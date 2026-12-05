@@ -177,7 +177,6 @@ HARDENED_GO2RTC_HEADER = """app:
 
 api:
   listen: ":1984"
-  origin: "*"
   allow_paths:
     - /api/ws
     - /api/webrtc
@@ -273,6 +272,7 @@ def ensure_hardened_go2rtc_yaml(base_dir: str = None) -> bool:
         ])
         with open(yaml_path + ".tmp", "w", encoding="utf-8") as f:
             f.write(bootstrap)
+        os.chmod(yaml_path + ".tmp", 0o600)
         os.replace(yaml_path + ".tmp", yaml_path)
         return True
 
@@ -290,7 +290,13 @@ def ensure_hardened_go2rtc_yaml(base_dir: str = None) -> bool:
         cleaned_lines.append(line)
 
     text = "\n".join(cleaned_lines) + "\n"
-    if "app:\n  modules:" not in text or "echo:\n  allow_paths:" not in text or "- /api/streams" in text or "- /api/xiaomi" in text:
+    if (
+        "app:\n  modules:" not in text
+        or "echo:\n  allow_paths:" not in text
+        or "- /api/streams" in text
+        or "- /api/xiaomi" in text
+        or 'origin: "*"' in text
+    ):
         # Preserve rtsp/webrtc/ffmpeg/xiaomi/streams sections while replacing top api/exec/app blocks
         tail_idx = -1
         for section in ("\nrtsp:", "\nwebrtc:", "\nffmpeg:", "\nxiaomi:", "\nstreams:"):
@@ -307,7 +313,14 @@ def ensure_hardened_go2rtc_yaml(base_dir: str = None) -> bool:
     if modified:
         with open(yaml_path + ".tmp", "w", encoding="utf-8") as f:
             f.write(text)
+        os.chmod(yaml_path + ".tmp", 0o600)
         os.replace(yaml_path + ".tmp", yaml_path)
+    else:
+        try:
+            if (os.stat(yaml_path).st_mode & 0o777) != 0o600:
+                os.chmod(yaml_path, 0o600)
+        except OSError:
+            pass
     return modified
 
 
@@ -583,14 +596,18 @@ class XiaomiWizardSession:
 
             if os.path.exists(env_path):
                 shutil.copyfile(env_path, env_path + ".bak")
+                os.chmod(env_path + ".bak", 0o600)
             with open(env_path + ".tmp", "w", encoding="utf-8") as f:
                 f.write(new_env)
+            os.chmod(env_path + ".tmp", 0o600)
             os.replace(env_path + ".tmp", env_path)
 
             if os.path.exists(yaml_path):
                 shutil.copyfile(yaml_path, yaml_path + ".bak")
+                os.chmod(yaml_path + ".bak", 0o600)
             with open(yaml_path + ".tmp", "w", encoding="utf-8") as f:
                 f.write(new_yaml)
+            os.chmod(yaml_path + ".tmp", 0o600)
             os.replace(yaml_path + ".tmp", yaml_path)
 
             logger.info("Successfully updated .env and go2rtc.yaml with backup.")

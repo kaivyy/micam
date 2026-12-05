@@ -15,7 +15,6 @@ app:
 
 api:
   listen: ":1984"
-  origin: "*"
   allow_paths:
     - /api/ws
     - /api/webrtc

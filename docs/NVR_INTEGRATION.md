@@ -8,6 +8,9 @@ The Xiaomi CW100 gateway re-broadcasts both camera lenses as high-definition RTS
 
 Replace `<HOST_IP>` with the local IP address of your host machine running this gateway:
 
+> [!NOTE]
+> Since the security hardening updates (`v0.1.9`+), `go2rtc` binds RTSP to loopback (`127.0.0.1:8554`) by default for same-host NVR tools (Frigate / Home Assistant / `youtube_streamer.py`) and restricts HTTP/WebSocket routes via `api.allow_paths` to `/api/ws`, `/api/webrtc`, `/api/frame.jpeg`, and `/api/restart`. If an external LAN NVR needs RTSP access, explicitly configure `rtsp.listen` or use a private VPN tunnel (e.g., Tailscale).
+
 | Stream | Description | RTSP URI | WebRTC Browser URI |
 | :--- | :--- | :--- | :--- |
 | **Lensa 1** | Primary Wide Angle Sensor | `rtsp://<HOST_IP>:8554/cctv_lensa_kiri` | `http://<HOST_IP>:1984/stream.html?src=cctv_lensa_kiri` |

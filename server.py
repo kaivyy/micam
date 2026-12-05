@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
+import atexit
 import http.server
+from http import cookies
+import hmac
 import socketserver
 import json
 import socket
 import hashlib
+import secrets
+import signal
 import time
 import os
 import re
@@ -11,6 +16,7 @@ import sys
 import shutil
 import threading
 import subprocess
+import urllib.parse
 import urllib.request
 from urllib.parse import urlparse, parse_qs
 from Crypto.Cipher import AES
@@ -42,6 +48,7 @@ from youtube_streamer import youtube_streamer, normalize_layout_options, validat
 
 _RE_TELEGRAM_TOKEN = re.compile(r"^[0-9]{5,16}:[A-Za-z0-9_-]{20,64}$")
 _RE_TELEGRAM_CHAT_ID = re.compile(r"^(-?[0-9]{1,24}|@[A-Za-z0-9_]{5,64})$")
+_RE_MP4_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.mp4$")
 
 try:
     ensure_hardened_go2rtc_yaml(BASE_DIR)
@@ -62,6 +69,88 @@ XIAOMI_USER_ID = os.environ.get("XIAOMI_USER_ID", "-")
 XIAOMI_USER_EMAIL = os.environ.get("XIAOMI_USER_EMAIL", "Connected Account")
 STREAM_LEFT = os.environ.get("CCTV_STREAM_LEFT", "cctv_lensa_kiri")
 STREAM_RIGHT = os.environ.get("CCTV_STREAM_RIGHT", "cctv_lensa_kanan")
+CCTV_PIN = os.environ.get("CCTV_PIN", "").strip()
+
+_PIN_HMAC_SECRET = secrets.token_bytes(32)
+_PIN_COOKIE_NAME = "cctv_pin_session"
+_PIN_SESSION_TTL = 12 * 3600
+_PIN_MAX_FAILS = 5
+_PIN_LOCKOUT_SECONDS = 60
+_PIN_ATTEMPTS = {}
+_PIN_ATTEMPTS_LOCK = threading.Lock()
+
+
+def _is_pin_enabled() -> bool:
+    return bool(CCTV_PIN and CCTV_PIN.strip())
+
+
+def _sign_pin_token(issued_ts: int) -> str:
+    msg = f"{issued_ts}:{CCTV_PIN.strip()}".encode("utf-8")
+    sig = hmac.new(_PIN_HMAC_SECRET, msg, hashlib.sha256).hexdigest()
+    return f"{issued_ts}.{sig}"
+
+
+def _verify_pin_cookie(cookie_header: str) -> bool:
+    if not _is_pin_enabled():
+        return True
+    if not cookie_header:
+        return False
+    jar = cookies.SimpleCookie()
+    try:
+        jar.load(cookie_header)
+    except Exception:
+        return False
+    morsel = jar.get(_PIN_COOKIE_NAME)
+    if not morsel or not morsel.value or "." not in morsel.value:
+        return False
+    ts_str, sig = morsel.value.split(".", 1)
+    try:
+        issued_ts = int(ts_str)
+    except ValueError:
+        return False
+    now = int(time.time())
+    if issued_ts > now + 60 or (now - issued_ts) > _PIN_SESSION_TTL:
+        return False
+    expected = _sign_pin_token(issued_ts).split(".", 1)[1]
+    return hmac.compare_digest(sig, expected)
+
+
+def _check_pin_rate_limit(client_ip: str) -> int:
+    now = time.time()
+    with _PIN_ATTEMPTS_LOCK:
+        entry = _PIN_ATTEMPTS.get(client_ip)
+        if not entry:
+            return 0
+        _, lock_until = entry
+        if lock_until > now:
+            return max(1, int(lock_until - now) + 1)
+        return 0
+
+
+def _record_pin_result(client_ip: str, matched: bool) -> int:
+    now = time.time()
+    with _PIN_ATTEMPTS_LOCK:
+        if matched:
+            _PIN_ATTEMPTS.pop(client_ip, None)
+            return 0
+        if len(_PIN_ATTEMPTS) >= 1024:
+            expired = [ip for ip, (_, lu) in _PIN_ATTEMPTS.items() if lu and lu <= now]
+            for ip in expired:
+                _PIN_ATTEMPTS.pop(ip, None)
+            while len(_PIN_ATTEMPTS) >= 512:
+                _PIN_ATTEMPTS.pop(next(iter(_PIN_ATTEMPTS)), None)
+        fails, lock_until = _PIN_ATTEMPTS.get(client_ip, (0, 0.0))
+        if lock_until and lock_until <= now:
+            fails = 0
+            lock_until = 0.0
+        fails += 1
+        if fails >= _PIN_MAX_FAILS:
+            lock_until = now + _PIN_LOCKOUT_SECONDS
+            _PIN_ATTEMPTS[client_ip] = (fails, lock_until)
+            return _PIN_LOCKOUT_SECONDS
+        _PIN_ATTEMPTS[client_ip] = (fails, 0.0)
+        return 0
+
 
 _status_cache = {"data": None, "timestamp": 0}
 _status_lock = threading.Lock()
@@ -81,7 +170,7 @@ _global_standby = False
 _global_standby_lock = threading.Lock()
 
 def refresh_runtime_config():
-    global CAMERA_IP, CAMERA_PORT, TOKEN_HEX, TOKEN, DID, CCTV_NAME, CCTV_MODEL, CCTV_LENS_MODE, XIAOMI_USER_ID, XIAOMI_USER_EMAIL
+    global CAMERA_IP, CAMERA_PORT, TOKEN_HEX, TOKEN, DID, CCTV_NAME, CCTV_MODEL, CCTV_LENS_MODE, XIAOMI_USER_ID, XIAOMI_USER_EMAIL, CCTV_PIN
     load_env(os.path.join(BASE_DIR, ".env"))
     CAMERA_IP = os.environ.get("CCTV_CAMERA_IP", "192.168.1.100")
     CAMERA_PORT = int(os.environ.get("CCTV_CAMERA_PORT", 54321))
@@ -93,6 +182,7 @@ def refresh_runtime_config():
     CCTV_LENS_MODE = os.environ.get("CCTV_LENS_MODE", "dual")
     XIAOMI_USER_ID = os.environ.get("XIAOMI_USER_ID", "-")
     XIAOMI_USER_EMAIL = os.environ.get("XIAOMI_USER_EMAIL", "Connected Account")
+    CCTV_PIN = os.environ.get("CCTV_PIN", "").strip()
 
 def get_wizard_configuration_status():
     cam_ip = os.environ.get("CCTV_CAMERA_IP", "").strip()
@@ -199,33 +289,85 @@ def send_miio_rpc(method, params, timeout=2.5):
     hello = bytes.fromhex("21310020ffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(timeout)
-    sock.sendto(hello, (CAMERA_IP, CAMERA_PORT))
-    resp, _ = sock.recvfrom(1024)
-    dev_id, stamp = resp[8:12], resp[12:16]
+    try:
+        sock.sendto(hello, (CAMERA_IP, CAMERA_PORT))
+        resp, _ = sock.recvfrom(1024)
+        dev_id, stamp = resp[8:12], resp[12:16]
 
-    key = hashlib.md5(TOKEN).digest()
-    iv = hashlib.md5(key + TOKEN).digest()
+        key = hashlib.md5(TOKEN).digest()
+        iv = hashlib.md5(key + TOKEN).digest()
 
-    req = {"id": int(time.time() * 1000) % 100000, "method": method, "params": params}
-    payload = json.dumps(req).encode()
-    pad_len = 16 - (len(payload) % 16)
-    padded = payload + bytes([pad_len] * pad_len)
-    encrypted = AES.new(key, AES.MODE_CBC, iv).encrypt(padded)
+        req = {"id": int(time.time() * 1000) % 100000, "method": method, "params": params}
+        payload = json.dumps(req).encode()
+        pad_len = 16 - (len(payload) % 16)
+        padded = payload + bytes([pad_len] * pad_len)
+        encrypted = AES.new(key, AES.MODE_CBC, iv).encrypt(padded)
 
-    length = 32 + len(encrypted)
-    header = bytes.fromhex("2131") + length.to_bytes(2, "big") + bytes(4) + dev_id + stamp
-    checksum = hashlib.md5(header[:16] + TOKEN + encrypted).digest()
-    packet = header[:16] + checksum + encrypted
+        length = 32 + len(encrypted)
+        header = bytes.fromhex("2131") + length.to_bytes(2, "big") + bytes(4) + dev_id + stamp
+        checksum = hashlib.md5(header[:16] + TOKEN + encrypted).digest()
+        packet = header[:16] + checksum + encrypted
 
-    sock.sendto(packet, (CAMERA_IP, CAMERA_PORT))
-    res_data, _ = sock.recvfrom(4096)
-    decrypted = AES.new(key, AES.MODE_CBC, iv).decrypt(res_data[32:])
-    sock.close()
-    return json.loads(decrypted[:-decrypted[-1]].decode())
+        sock.sendto(packet, (CAMERA_IP, CAMERA_PORT))
+        res_data, _ = sock.recvfrom(4096)
+        decrypted = AES.new(key, AES.MODE_CBC, iv).decrypt(res_data[32:])
+        return json.loads(decrypted[:-decrypted[-1]].decode())
+    finally:
+        sock.close()
 
 class CCTVHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=PUBLIC_DIR, **kwargs)
+
+    def setup(self):
+        super().setup()
+        try:
+            self.request.settimeout(15.0)
+        except Exception:
+            pass
+
+    def _get_client_ip(self) -> str:
+        peer_ip = self.client_address[0] if self.client_address else "unknown"
+        if peer_ip in ("127.0.0.1", "::1"):
+            real_ip = self.headers.get("X-Real-IP", "").strip()
+            if real_ip:
+                return real_ip
+            xff = self.headers.get("X-Forwarded-For", "").strip()
+            if xff:
+                return xff.split(",")[-1].strip()
+        return peer_ip
+
+    def _build_pin_cookie(self, value: str, max_age: int) -> str:
+        parts = [
+            f"{_PIN_COOKIE_NAME}={value}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+            f"Max-Age={max_age}",
+        ]
+        if self.headers.get("X-Forwarded-Proto", "").lower() == "https":
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _is_pin_unlocked(self) -> bool:
+        return _verify_pin_cookie(self.headers.get("Cookie", ""))
+
+    def _require_pin_unlocked(self) -> bool:
+        if self._is_pin_unlocked():
+            return True
+        self.send_json({
+            "success": False,
+            "pin_required": True,
+            "error": "PIN keamanan diperlukan untuk aksi ini",
+        }, status=401)
+        return False
+
+    def _call_miio_or_502(self, method, params, timeout=2.5):
+        try:
+            return send_miio_rpc(method, params, timeout=timeout)
+        except Exception as e:
+            self.send_json({"success": False, "error": f"Kamera tidak merespons: {e}"}, status=502)
+            return None
 
     def do_HEAD(self):
         self.do_GET()
@@ -239,6 +381,11 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_api_status()
         elif parsed.path == "/api/streams/standby":
             self.send_json({"standby": _global_standby})
+        elif parsed.path == "/api/pin/status":
+            self.send_json({
+                "pin_enabled": _is_pin_enabled(),
+                "unlocked": self._is_pin_unlocked(),
+            })
         elif parsed.path == "/api/wizard/check":
             self.send_json(get_wizard_configuration_status())
         elif parsed.path == "/api/wizard/status":
@@ -350,6 +497,8 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
         if not self._is_same_origin():
             self.send_json({"success": False, "error": "Cross-origin request forbidden"}, status=403)
             return
+        if not self._require_pin_unlocked():
+            return
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/recordings/"):
             filename = parsed.path.replace("/api/recordings/", "").strip("/")
@@ -364,56 +513,133 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({"success": False, "error": "Cross-origin request forbidden"}, status=403)
             return
         parsed = urlparse(self.path)
-        length = int(self.headers.get("Content-Length", 0))
+        raw_cl = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_cl)
+        except (ValueError, TypeError):
+            self.send_json({"success": False, "error": "Invalid Content-Length"}, status=400)
+            return
+        if length < 0:
+            self.send_json({"success": False, "error": "Invalid Content-Length"}, status=400)
+            return
         if length > 65536:
             self.send_json({"success": False, "error": "Payload too large"}, status=413)
             return
         body = self.rfile.read(length) if length > 0 else b"{}"
         try:
             data = json.loads(body.decode("utf-8")) if body else {}
-        except:
+        except Exception:
             data = {}
+
+        if parsed.path == "/api/pin/verify":
+            if not _is_pin_enabled():
+                self.send_json({"success": True, "pin_enabled": False, "unlocked": True})
+                return
+            client_ip = self._get_client_ip()
+            retry_after = _check_pin_rate_limit(client_ip)
+            if retry_after > 0:
+                self.send_json({
+                    "success": False,
+                    "locked": True,
+                    "retry_after": retry_after,
+                    "error": f"Terlalu banyak percobaan PIN. Coba lagi dalam {retry_after} detik.",
+                }, status=429)
+                return
+            pin_input = str(data.get("pin", "")).strip()
+            matched = hmac.compare_digest(pin_input.encode("utf-8"), CCTV_PIN.strip().encode("utf-8"))
+            lock_secs = _record_pin_result(client_ip, matched)
+            if not matched:
+                if lock_secs > 0:
+                    self.send_json({
+                        "success": False,
+                        "locked": True,
+                        "retry_after": lock_secs,
+                        "error": f"Terlalu banyak percobaan PIN. Coba lagi dalam {lock_secs} detik.",
+                    }, status=429)
+                else:
+                    self.send_json({"success": False, "locked": False, "error": "PIN salah"}, status=403)
+                return
+            token = _sign_pin_token(int(time.time()))
+            cookie_hdr = self._build_pin_cookie(token, _PIN_SESSION_TTL)
+            self.send_json(
+                {"success": True, "pin_enabled": True, "unlocked": True},
+                extra_headers=[("Set-Cookie", cookie_hdr)],
+            )
+            return
+
+        if parsed.path == "/api/pin/lock":
+            cookie_hdr = self._build_pin_cookie("", 0)
+            self.send_json(
+                {"success": True, "pin_enabled": _is_pin_enabled(), "unlocked": not _is_pin_enabled()},
+                extra_headers=[("Set-Cookie", cookie_hdr)],
+            )
+            return
+
+        if not self._require_pin_unlocked():
+            return
 
         if parsed.path == "/api/control/light":
             state = bool(data.get("state", False))
-            res = send_miio_rpc("set_properties", [{"did": DID, "siid": 16, "piid": 1, "value": state}])
+            res = self._call_miio_or_502("set_properties", [{"did": DID, "siid": 16, "piid": 1, "value": state}])
+            if res is None:
+                return
             invalidate_status_cache()
             self.send_json({"success": True, "result": res, "state": state})
 
         elif parsed.path == "/api/control/power":
             state = bool(data.get("state", True))
-            res = send_miio_rpc("set_properties", [{"did": DID, "siid": 2, "piid": 1, "value": state}])
+            res = self._call_miio_or_502("set_properties", [{"did": DID, "siid": 2, "piid": 1, "value": state}])
+            if res is None:
+                return
             invalidate_status_cache()
             self.send_json({"success": True, "result": res, "state": state})
 
         elif parsed.path == "/api/control/nightshot":
-            val = int(data.get("value", 2))
-            res = send_miio_rpc("set_properties", [{"did": DID, "siid": 2, "piid": 3, "value": val}])
+            try:
+                val = int(data.get("value", 2))
+            except (ValueError, TypeError) as e:
+                self.send_json({"success": False, "error": f"Nilai nightshot tidak valid: {e}"}, status=400)
+                return
+            res = self._call_miio_or_502("set_properties", [{"did": DID, "siid": 2, "piid": 3, "value": val}])
+            if res is None:
+                return
             invalidate_status_cache()
             self.send_json({"success": True, "result": res, "value": val})
 
         elif parsed.path == "/api/action/p2p":
-            res = send_miio_rpc("action", {"did": DID, "siid": 9, "aiid": 1, "in": []})
+            res = self._call_miio_or_502("action", {"did": DID, "siid": 9, "aiid": 1, "in": []})
+            if res is None:
+                return
             self.send_json({"success": True, "result": res})
 
         elif parsed.path == "/api/action/reboot":
-            res = send_miio_rpc("action", {"did": DID, "siid": 2, "aiid": 2, "in": []})
+            res = self._call_miio_or_502("action", {"did": DID, "siid": 2, "aiid": 2, "in": []})
+            if res is None:
+                return
             invalidate_status_cache()
             self.send_json({"success": True, "result": res})
 
         elif parsed.path == "/api/control/siren":
-            res = send_miio_rpc("action", {"did": DID, "siid": 20, "aiid": 1, "in": []})
+            res = self._call_miio_or_502("action", {"did": DID, "siid": 20, "aiid": 1, "in": []})
+            if res is None:
+                return
             self.send_json({"success": True, "result": res})
 
         elif parsed.path == "/api/control/ai":
             prop_type = data.get("type", "")
             val = bool(data.get("value", False))
             if prop_type == "motion":
-                res = send_miio_rpc("set_properties", [{"did": DID, "siid": 5, "piid": 1, "value": val}])
+                res = self._call_miio_or_502("set_properties", [{"did": DID, "siid": 5, "piid": 1, "value": val}])
+                if res is None:
+                    return
             elif prop_type == "human":
-                res = send_miio_rpc("set_properties", [{"did": DID, "siid": 8, "piid": 6, "value": val}])
+                res = self._call_miio_or_502("set_properties", [{"did": DID, "siid": 8, "piid": 6, "value": val}])
+                if res is None:
+                    return
             elif prop_type == "car":
-                res = send_miio_rpc("set_properties", [{"did": DID, "siid": 8, "piid": 21, "value": val}])
+                res = self._call_miio_or_502("set_properties", [{"did": DID, "siid": 8, "piid": 21, "value": val}])
+                if res is None:
+                    return
             else:
                 res = None
             invalidate_status_cache()
@@ -431,7 +657,7 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"success": False, "error": "Format Token Bot atau Chat ID Telegram tidak valid"}, status=400)
             else:
                 try:
-                    with urllib.request.urlopen(f"{GO2RTC_API}/api/frame.jpeg?src=cctv_garasi_kiri", timeout=6) as resp:
+                    with urllib.request.urlopen(f"{GO2RTC_API}/api/frame.jpeg?src={STREAM_LEFT}", timeout=6) as resp:
                         img_bytes = resp.read()
 
                     boundary = "----TelegramFormBoundaryCCTV789"
@@ -478,37 +704,12 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             success, msg = recorder.delete_recording(filename)
             self.send_json({"success": success, "message": msg, "status": recorder.get_status()})
 
-        # Xiaomi Auth Endpoints
-        elif parsed.path == "/api/auth/login":
-            username = data.get("username", "")
-            password = data.get("password", "")
-            payload = f"username={urllib.parse.quote(username)}&password={urllib.parse.quote(password)}".encode()
-            req = urllib.request.Request(f"{GO2RTC_API}/api/xiaomi", data=payload, method="POST")
-            try:
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    body_resp = resp.read().decode("utf-8")
-                    self.send_json({"status": resp.status, "response": body_resp})
-            except urllib.error.HTTPError as e:
-                body_resp = e.read().decode("utf-8")
-                try:
-                    parsed_err = json.loads(body_resp)
-                except:
-                    parsed_err = {"raw": body_resp}
-                self.send_json({"status": e.code, "error": parsed_err})
-            except Exception as e:
-                self.send_json({"status": 500, "error": str(e)})
-
-        elif parsed.path == "/api/auth/verify_otp":
-            code = data.get("code", "").strip()
-            payload = f"verify={urllib.parse.quote(code)}".encode()
-            req = urllib.request.Request(f"{GO2RTC_API}/api/xiaomi", data=payload, method="POST")
-            try:
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    self.send_json({"success": True, "status": resp.status})
-            except urllib.error.HTTPError as e:
-                self.send_json({"success": False, "status": e.code, "error": e.read().decode("utf-8")})
-            except Exception as e:
-                self.send_json({"success": False, "error": str(e)})
+        # Xiaomi Auth Endpoints (Deprecated: Password login removed, use QR Setup Wizard)
+        elif parsed.path in ("/api/auth/login", "/api/auth/verify_otp"):
+            self.send_json({
+                "success": False,
+                "error": "Endpoint autentikasi password sudah dinonaktifkan. Gunakan Setup Wizard QR (/api/wizard/start)."
+            }, status=410)
 
         elif parsed.path == "/api/wizard/start":
             self.send_json(wizard_session.start_qr_session())
@@ -617,6 +818,10 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
                 auto_start=auto_start,
                 layout_options=layout_options
             )
+            if success:
+                with _global_standby_lock:
+                    _global_standby = False
+                invalidate_status_cache()
             self.send_json({"success": success, "message": msg, "status": youtube_streamer.get_status()}, status=200 if success else 400)
 
         elif parsed.path == "/api/youtube/stop":
@@ -653,6 +858,8 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             if _global_standby:
                 if hasattr(youtube_streamer, "pause_for_standby"):
                     youtube_streamer.pause_for_standby()
+                if hasattr(recorder, "pause_for_standby"):
+                    recorder.pause_for_standby()
                 try:
                     req = urllib.request.Request(f"{GO2RTC_API}/api/restart", data=b"", method="POST")
                     urllib.request.urlopen(req, timeout=3)
@@ -661,6 +868,8 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             else:
                 if hasattr(youtube_streamer, "resume_from_standby"):
                     youtube_streamer.resume_from_standby()
+                if hasattr(recorder, "resume_from_standby"):
+                    recorder.resume_from_standby()
 
             self.send_json({"success": True, "standby": _global_standby})
 
@@ -670,6 +879,8 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             invalidate_status_cache()
             if hasattr(youtube_streamer, "pause_for_standby"):
                 youtube_streamer.pause_for_standby()
+            if hasattr(recorder, "pause_for_standby"):
+                recorder.pause_for_standby()
             try:
                 req = urllib.request.Request(f"{GO2RTC_API}/api/restart", data=b"", method="POST")
                 urllib.request.urlopen(req, timeout=3)
@@ -693,12 +904,14 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"success": False, "error": f"Nilai tidak valid: {e}"}, status=400)
                 return
 
-            res = send_miio_rpc("set_properties", [{
+            res = self._call_miio_or_502("set_properties", [{
                 "did": DID,
                 "siid": prop_info["siid"],
                 "piid": prop_info["piid"],
                 "value": target_val
             }])
+            if res is None:
+                return
             invalidate_advanced_cache()
             invalidate_status_cache()
             self.send_json({
@@ -715,15 +928,30 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
         else:
             self.send_error(404, "Endpoint not found")
 
+    def _stream_file_range(self, filepath: str, start: int, length: int):
+        with open(filepath, "rb") as f:
+            f.seek(start)
+            remaining = length
+            chunk_size = 64 * 1024
+            while remaining > 0:
+                buf = f.read(min(remaining, chunk_size))
+                if not buf:
+                    break
+                try:
+                    self.wfile.write(buf)
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+                    break
+                remaining -= len(buf)
+
     def handle_video_stream(self, filename, as_attachment=False):
         clean_name = os.path.basename(filename)
-        if clean_name != filename or not filename.endswith(".mp4"):
+        if clean_name != filename or not _RE_MP4_FILENAME.match(clean_name):
             self.send_error(400, "Invalid filename")
             return
 
-        storage_dir = recorder.config["storage_dir"]
-        filepath = os.path.join(storage_dir, clean_name)
-        if not os.path.exists(filepath):
+        storage_dir = os.path.realpath(recorder.config["storage_dir"])
+        filepath = os.path.realpath(os.path.join(storage_dir, clean_name))
+        if not filepath.startswith(storage_dir + os.sep) or not os.path.isfile(filepath):
             self.send_error(404, "Recording not found")
             return
 
@@ -733,6 +961,11 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(500, f"Cannot stat file: {e}")
             return
 
+        try:
+            self.request.settimeout(60.0)
+        except Exception:
+            pass
+
         if as_attachment:
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
@@ -740,8 +973,7 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Content-Length", str(file_size))
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            with open(filepath, "rb") as f:
-                shutil.copyfileobj(f, self.wfile)
+            self._stream_file_range(filepath, 0, file_size)
             return
 
         range_header = self.headers.get("Range")
@@ -769,21 +1001,7 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-
-            with open(filepath, "rb") as f:
-                f.seek(start)
-                remaining = chunk_length
-                chunk_size = 64 * 1024
-                while remaining > 0:
-                    read_bytes = min(remaining, chunk_size)
-                    buf = f.read(read_bytes)
-                    if not buf:
-                        break
-                    try:
-                        self.wfile.write(buf)
-                    except BrokenPipeError:
-                        break
-                    remaining -= len(buf)
+            self._stream_file_range(filepath, start, chunk_length)
         else:
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
@@ -791,8 +1009,7 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            with open(filepath, "rb") as f:
-                shutil.copyfileobj(f, self.wfile)
+            self._stream_file_range(filepath, 0, file_size)
 
     def handle_api_status(self):
         now = time.time()
@@ -838,16 +1055,19 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
 
     def handle_api_ping(self):
         start = time.time()
+        s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.settimeout(1.0)
             s.sendto(bytes.fromhex("21310020ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), (CAMERA_IP, CAMERA_PORT))
             s.recvfrom(1024)
-            s.close()
             rtt_ms = round((time.time() - start) * 1000, 2)
             self.send_json({"alive": True, "rtt_ms": rtt_ms})
         except Exception as e:
             self.send_json({"alive": False, "error": str(e)}, status=500)
+        finally:
+            if s is not None:
+                s.close()
 
     def handle_auth_status(self):
         try:
@@ -915,7 +1135,7 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Expires", "0")
         super().end_headers()
 
-    def send_json(self, payload, status=200):
+    def send_json(self, payload, status=200, extra_headers=None):
         data = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -925,20 +1145,76 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Range")
+        if extra_headers:
+            for hdr_name, hdr_val in extra_headers:
+                self.send_header(hdr_name, hdr_val)
         self.end_headers()
         self.wfile.write(data)
 
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
     allow_reuse_address = True
+    _conn_sem = threading.BoundedSemaphore(64)
+
+    def process_request(self, request, client_address):
+        if not self._conn_sem.acquire(timeout=2.0):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: text/plain\r\n"
+                    b"Content-Length: 19\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b"Server busy, retry."
+                )
+            except Exception:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+_shutdown_lock = threading.Lock()
+_shutdown_done = False
+
+def _cleanup_subsystems():
+    global _shutdown_done
+    with _shutdown_lock:
+        if _shutdown_done:
+            return
+        _shutdown_done = True
+    try:
+        youtube_streamer.stop()
+    except Exception:
+        pass
+    try:
+        recorder.stop_all()
+    except Exception:
+        pass
 
 if __name__ == "__main__":
     os.makedirs(PUBLIC_DIR, exist_ok=True)
     server = ThreadedTCPServer(("", PORT), CCTVHandler)
+    atexit.register(_cleanup_subsystems)
+
+    def _handle_signal(signum, frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
     print(f"CCTV Dashboard Server listening on http://0.0.0.0:{PORT}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        _cleanup_subsystems()
         server.server_close()

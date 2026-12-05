@@ -1,8 +1,8 @@
 diff --git a/internal/api/api.go b/internal/api/api.go
-index dfb6511..b1672a9 100644
+index dfb6511..adaedc4 100644
 --- a/internal/api/api.go
 +++ b/internal/api/api.go
-@@ -205,6 +205,10 @@ func middlewareLog(next http.Handler) http.Handler {
+@@ -205,6 +205,19 @@ func middlewareLog(next http.Handler) http.Handler {
  	})
  }
  
@@ -10,36 +10,45 @@ index dfb6511..b1672a9 100644
 +	return isLoopback(remoteAddr)
 +}
 +
++func IsDirectLoopback(r *http.Request) bool {
++	if !isLoopback(r.RemoteAddr) {
++		return false
++	}
++	return r.Header.Get("X-Forwarded-For") == "" &&
++		r.Header.Get("X-Real-IP") == "" &&
++		r.Header.Get("Forwarded") == ""
++}
++
  func isLoopback(remoteAddr string) bool {
  	return strings.HasPrefix(remoteAddr, "127.") || strings.HasPrefix(remoteAddr, "[::1]") || remoteAddr == "@"
  }
-@@ -244,6 +248,10 @@ func apiHandler(w http.ResponseWriter, r *http.Request) {
+@@ -244,6 +257,10 @@ func apiHandler(w http.ResponseWriter, r *http.Request) {
  }
  
  func exitHandler(w http.ResponseWriter, r *http.Request) {
-+	if !isLoopback(r.RemoteAddr) {
++	if !IsDirectLoopback(r) {
 +		http.Error(w, "Forbidden", http.StatusForbidden)
 +		return
 +	}
  	if r.Method != "POST" {
  		http.Error(w, "", http.StatusBadRequest)
  		return
-@@ -262,6 +270,10 @@ func exitHandler(w http.ResponseWriter, r *http.Request) {
+@@ -262,6 +279,10 @@ func exitHandler(w http.ResponseWriter, r *http.Request) {
  }
  
  func restartHandler(w http.ResponseWriter, r *http.Request) {
-+	if !isLoopback(r.RemoteAddr) {
++	if !IsDirectLoopback(r) {
 +		http.Error(w, "Forbidden", http.StatusForbidden)
 +		return
 +	}
  	if r.Method != "POST" {
  		http.Error(w, "", http.StatusBadRequest)
  		return
-@@ -279,6 +291,10 @@ func restartHandler(w http.ResponseWriter, r *http.Request) {
+@@ -279,6 +300,10 @@ func restartHandler(w http.ResponseWriter, r *http.Request) {
  }
  
  func logHandler(w http.ResponseWriter, r *http.Request) {
-+	if !isLoopback(r.RemoteAddr) {
++	if !IsDirectLoopback(r) {
 +		http.Error(w, "Forbidden", http.StatusForbidden)
 +		return
 +	}
@@ -47,14 +56,14 @@ index dfb6511..b1672a9 100644
  	case "GET":
  		// Send current state of the log file immediately
 diff --git a/internal/api/config.go b/internal/api/config.go
-index 9072e8d..571d6e9 100644
+index 9072e8d..218685b 100644
 --- a/internal/api/config.go
 +++ b/internal/api/config.go
 @@ -10,6 +10,10 @@ import (
  )
  
  func configHandler(w http.ResponseWriter, r *http.Request) {
-+	if !isLoopback(r.RemoteAddr) {
++	if !IsDirectLoopback(r) {
 +		http.Error(w, "Forbidden", http.StatusForbidden)
 +		return
 +	}
@@ -70,6 +79,71 @@ index 9072e8d..571d6e9 100644
  		data, err := io.ReadAll(r.Body)
  		if err != nil {
  			http.Error(w, err.Error(), http.StatusBadRequest)
+diff --git a/internal/api/ws/ws.go b/internal/api/ws/ws.go
+index 02c2f90..a6bdd9b 100644
+--- a/internal/api/ws/ws.go
++++ b/internal/api/ws/ws.go
+@@ -3,6 +3,7 @@ package ws
+ import (
+ 	"encoding/json"
+ 	"io"
++	"net"
+ 	"net/http"
+ 	"net/url"
+ 	"strings"
+@@ -63,6 +64,21 @@ func HandleFunc(msgType string, handler WSHandler) {
+ 
+ var wsHandlers = make(map[string]WSHandler)
+ 
++func normalizeHost(host string) string {
++	h := strings.ToLower(strings.TrimSpace(host))
++	if h == "127.0.0.1" || h == "localhost" || h == "::1" {
++		return "localhost"
++	}
++	return h
++}
++
++func stripHostPort(hostport string) string {
++	if h, _, err := net.SplitHostPort(hostport); err == nil {
++		return h
++	}
++	return strings.Trim(hostport, "[]")
++}
++
+ func initWS(origin string) {
+ 	wsUp = &websocket.Upgrader{
+ 		ReadBufferSize:  4096,       // for SDP
+@@ -71,7 +87,7 @@ func initWS(origin string) {
+ 
+ 	switch origin {
+ 	case "":
+-		// same origin + ignore port
++		// same host regardless of port (also treats 127.0.0.1/localhost/::1 equivalently)
+ 		wsUp.CheckOrigin = func(r *http.Request) bool {
+ 			origin := r.Header["Origin"]
+ 			if len(origin) == 0 {
+@@ -81,15 +97,13 @@ func initWS(origin string) {
+ 			if err != nil {
+ 				return false
+ 			}
+-			if o.Host == r.Host {
+-				return true
+-			}
+-			log.Trace().Msgf("[api] ws origin=%s, host=%s", o.Host, r.Host)
+-			// https://github.com/AlexxIT/go2rtc/issues/118
+-			if i := strings.IndexByte(o.Host, ':'); i > 0 {
+-				return o.Host[:i] == r.Host
++			origHost := normalizeHost(o.Hostname())
++			reqHost := normalizeHost(stripHostPort(r.Host))
++			if origHost == "" || reqHost == "" {
++				return false
+ 			}
+-			return false
++			log.Trace().Msgf("[api] ws origin=%s (%s), host=%s (%s)", o.Host, origHost, r.Host, reqHost)
++			return origHost == reqHost
+ 		}
+ 	case "*":
+ 		// any origin
 diff --git a/internal/echo/echo.go b/internal/echo/echo.go
 index f33982f..c9c11ae 100644
 --- a/internal/echo/echo.go
@@ -188,14 +262,14 @@ index f3b8df0..db36af4 100644
  
  var log zerolog.Logger
 diff --git a/internal/xiaomi/xiaomi.go b/internal/xiaomi/xiaomi.go
-index 1e57842..cc95820 100644
+index 1e57842..d859389 100644
 --- a/internal/xiaomi/xiaomi.go
 +++ b/internal/xiaomi/xiaomi.go
 @@ -219,6 +219,10 @@ func wakeUpCamera(url *url.URL) error {
  }
  
  func apiXiaomi(w http.ResponseWriter, r *http.Request) {
-+	if !api.IsLoopback(r.RemoteAddr) {
++	if !api.IsDirectLoopback(r) {
 +		http.Error(w, "Forbidden", http.StatusForbidden)
 +		return
 +	}

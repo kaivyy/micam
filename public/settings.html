@@ -858,10 +858,13 @@
         ? '<path d="M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2z"/>'
         : '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/>';
       
-      toast.innerHTML = `
-        <span class="icon-svg toast-icon"><svg viewBox="0 0 24 24">${iconPath}</svg></span>
-        <span>${message}</span>
-      `;
+      const iconWrap = document.createElement('span');
+      iconWrap.className = 'icon-svg toast-icon';
+      iconWrap.innerHTML = `<svg viewBox="0 0 24 24">${iconPath}</svg>`;
+      const msgSpan = document.createElement('span');
+      msgSpan.textContent = String(message ?? '');
+      toast.appendChild(iconWrap);
+      toast.appendChild(msgSpan);
       container.appendChild(toast);
       
       requestAnimationFrame(() => {

@@ -1,12 +1,17 @@
+import http.client
 import json
 import os
+import socket
+import ssl
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+import server
 from xiaomi_wizard import (
     XiaomiWizardSession,
     ensure_hardened_go2rtc_yaml,
@@ -249,3 +254,159 @@ def test_youtube_stream_key_and_recorder_storage_dir_hardening():
     st = recorder.update_config({"storage_dir": "/tmp/arbitrary_dir_attempt"})
     assert st["config"]["storage_dir"] == DEFAULT_STORAGE_DIR
     assert recorder.config["storage_dir"] == DEFAULT_STORAGE_DIR
+
+
+def _ws_handshake(origin=None, host="127.0.0.1:1984"):
+    sock = socket.create_connection(("127.0.0.1", 1984), timeout=3)
+    try:
+        headers = [
+            "GET /api/ws?src=cctv_lensa_kiri HTTP/1.1",
+            f"Host: {host}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if origin is not None:
+            headers.append(f"Origin: {origin}")
+        req = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii")
+        sock.sendall(req)
+        resp = sock.recv(2048).decode("utf-8", errors="replace")
+        return resp.splitlines()[0] if resp else ""
+    finally:
+        sock.close()
+
+
+def test_go2rtc_ws_origin_validation():
+    # Foreign browser Origin must be rejected with 403 Forbidden
+    evil_status = _ws_handshake(origin="https://evil.example.com")
+    assert "403" in evil_status
+
+    # Same-host cross-port dashboard origins must succeed (101 Switching Protocols)
+    ok_ip_status = _ws_handshake(origin="http://127.0.0.1:8088")
+    assert "101" in ok_ip_status
+
+    ok_local_status = _ws_handshake(origin="http://localhost:8088")
+    assert "101" in ok_local_status
+
+
+def test_nginx_1985_blocks_non_ws_routes():
+    ctx = ssl._create_unverified_context()
+    for method, path in (("POST", "/api/restart"), ("GET", "/api/config"), ("GET", "/")):
+        req = urllib.request.Request(f"https://127.0.0.1:1985{path}", data=b"" if method == "POST" else None, method=method)
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, context=ctx, timeout=4)
+        assert exc_info.value.code == 403
+
+
+def test_sensitive_config_file_permissions():
+    base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    for fname in (".env", "go2rtc.yaml", "youtube_config.json"):
+        fpath = os.path.join(base_dir, fname)
+        if os.path.exists(fpath):
+            mode = os.stat(fpath).st_mode & 0o777
+            assert (mode & 0o077) == 0, f"{fname} must not be group/world accessible (got {oct(mode)})"
+
+    for yaml_name in ("go2rtc.yaml", "go2rtc.example.yaml"):
+        ypath = os.path.join(base_dir, yaml_name)
+        if os.path.exists(ypath):
+            with open(ypath, "r", encoding="utf-8") as f:
+                assert 'origin: "*"' not in f.read(), f"{yaml_name} must not set wildcard origin"
+
+
+def test_server_security_validation_pin_and_deprecated_endpoints(monkeypatch):
+    srv = server.ThreadedTCPServer(("127.0.0.1", 0), server.CCTVHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1. Negative or non-numeric Content-Length must return 400
+        for bad_cl in ("-5", "notanint"):
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+                sock.sendall(
+                    f"POST /api/control/ptz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {bad_cl}\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+                first_line = sock.recv(1024).decode("utf-8", errors="replace").splitlines()[0]
+                assert "400" in first_line
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+
+        # 2. Deprecated password auth endpoints return 410 Gone
+        for ep in ("/api/auth/login", "/api/auth/verify_otp"):
+            conn.request("POST", ep, body="{}", headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 410
+
+        # 3. Invalid recording filenames rejected (403 dotfile block on ..%2f.env, 400 on invalid names)
+        conn.request("GET", "/api/recordings/..%2f.env/stream")
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status in (400, 403)
+
+        for bad_name in ("bad;name.mp4", "sub%2fclip.mp4"):
+            conn.request("GET", f"/api/recordings/{bad_name}/stream")
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 400
+
+        # 4. Opt-in CCTV_PIN protects mutating endpoints and rate-limits failures
+        monkeypatch.setattr(server, "CCTV_PIN", "654321")
+        with server._PIN_ATTEMPTS_LOCK:
+            server._PIN_ATTEMPTS.clear()
+
+        conn.request("GET", "/api/pin/status")
+        resp = conn.getresponse()
+        st = json.loads(resp.read().decode("utf-8"))
+        assert resp.status == 200
+        assert st == {"pin_enabled": True, "unlocked": False}
+
+        conn.request("POST", "/api/control/ptz", body="{}", headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        assert resp.status == 401
+        assert json.loads(resp.read().decode("utf-8")).get("pin_required") is True
+
+        conn.request("DELETE", "/api/recordings/missing.mp4")
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 401
+
+        for attempt in range(4):
+            conn.request("POST", "/api/pin/verify", body='{"pin":"000000"}', headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 403, f"Attempt {attempt + 1} expected 403"
+
+        conn.request("POST", "/api/pin/verify", body='{"pin":"000000"}', headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        body_429 = json.loads(resp.read().decode("utf-8"))
+        assert resp.status == 429
+        assert body_429.get("locked") is True
+
+        with server._PIN_ATTEMPTS_LOCK:
+            server._PIN_ATTEMPTS.clear()
+
+        conn.request("POST", "/api/pin/verify", body='{"pin":"654321"}', headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 200
+        set_cookie = resp.getheader("Set-Cookie") or ""
+        assert "cctv_pin_session=" in set_cookie
+        assert "HttpOnly" in set_cookie
+        assert "SameSite=Strict" in set_cookie
+
+        cookie_pair = set_cookie.split(";", 1)[0]
+        conn.request("POST", "/api/control/ptz", body="{}", headers={"Content-Type": "application/json", "Cookie": cookie_pair})
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert "Fixed Lens" in json.loads(resp.read().decode("utf-8")).get("message", "")
+
+        conn.request("POST", "/api/pin/lock", body="{}", headers={"Content-Type": "application/json", "Cookie": cookie_pair})
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 200
+        assert "Max-Age=0" in (resp.getheader("Set-Cookie") or "")
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

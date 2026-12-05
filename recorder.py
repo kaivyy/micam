@@ -69,6 +69,7 @@ class RecorderManager:
         self.manual_start_times = {}
         self.manual_filepaths = {}
         self.auto_procs = {}    # "left": Popen, "right": Popen
+        self.paused_by_standby = False
         self._storage_cache_time = 0
         self._storage_cached_count = 0
         self._storage_cached_bytes = 0
@@ -135,8 +136,10 @@ class RecorderManager:
 
             # Handle auto-record state toggle
             if self.config.get("auto_record_enabled", False):
+                self.paused_by_standby = False
                 self._restart_auto_locked()
             else:
+                self.paused_by_standby = False
                 self._stop_auto_locked()
 
         return self.get_status()
@@ -177,36 +180,40 @@ class RecorderManager:
 
     def stop_manual(self, lens="both"):
         with self.lock:
-            lenses = ["left", "right"] if lens == "both" else [lens]
-            res = {}
-            for l in lenses:
-                p = self.manual_procs.get(l)
-                filepath = self.manual_filepaths.get(l)
-                if p and p.poll() is None:
-                    try:
-                        p.send_signal(signal.SIGINT)
-                        try:
-                            p.wait(timeout=4)
-                        except subprocess.TimeoutExpired:
-                            p.kill()
-                    except Exception as e:
-                        print(f"[Recorder] Stop error {l}: {e}", file=sys.stderr)
-                    res[l] = "stopped"
-                else:
-                    res[l] = "not_running"
-                self.manual_procs.pop(l, None)
-                self.manual_start_times.pop(l, None)
-                self.manual_filepaths.pop(l, None)
+            return self._stop_manual_locked(lens)
 
-                # Clean up if file is empty or corrupted (< 10KB)
-                if filepath and os.path.exists(filepath):
+    def _stop_manual_locked(self, lens="both"):
+        lenses = ["left", "right"] if lens == "both" else [lens]
+        res = {}
+        for l in lenses:
+            p = self.manual_procs.get(l)
+            filepath = self.manual_filepaths.get(l)
+            if p and p.poll() is None:
+                try:
+                    p.send_signal(signal.SIGINT)
                     try:
-                        if os.path.getsize(filepath) < 10000:
-                            os.remove(filepath)
-                            print(f"[Recorder] Removed empty/aborted recording: {filepath}")
-                    except Exception:
-                        pass
-            return res
+                        p.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait(timeout=2)
+                except Exception as e:
+                    print(f"[Recorder] Stop error {l}: {e}", file=sys.stderr)
+                res[l] = "stopped"
+            else:
+                res[l] = "not_running"
+            self.manual_procs.pop(l, None)
+            self.manual_start_times.pop(l, None)
+            self.manual_filepaths.pop(l, None)
+
+            # Clean up if file is empty or corrupted (< 10KB)
+            if filepath and os.path.exists(filepath):
+                try:
+                    if os.path.getsize(filepath) < 10000:
+                        os.remove(filepath)
+                        print(f"[Recorder] Removed empty/aborted recording: {filepath}")
+                except Exception:
+                    pass
+        return res
 
     # Auto Segmented Recording (DVR Continuous)
     def start_auto(self):
@@ -242,6 +249,27 @@ class RecorderManager:
 
     def stop_auto(self):
         with self.lock:
+            self.paused_by_standby = False
+            self._stop_auto_locked()
+
+    def pause_for_standby(self):
+        with self.lock:
+            self._stop_manual_locked("both")
+            has_auto = any(p and p.poll() is None for p in self.auto_procs.values())
+            if has_auto or self.config.get("auto_record_enabled", False):
+                self.paused_by_standby = bool(self.config.get("auto_record_enabled", False))
+            self._stop_auto_locked()
+
+    def resume_from_standby(self):
+        with self.lock:
+            if self.paused_by_standby:
+                self.paused_by_standby = False
+                if self.config.get("auto_record_enabled", False):
+                    self._restart_auto_locked()
+
+    def stop_all(self):
+        with self.lock:
+            self._stop_manual_locked("both")
             self._stop_auto_locked()
 
     def _stop_auto_locked(self):
@@ -253,6 +281,7 @@ class RecorderManager:
                         p.wait(timeout=4)
                     except subprocess.TimeoutExpired:
                         p.kill()
+                        p.wait(timeout=2)
                 except Exception as e:
                     print(f"[Recorder] Auto stop error {l}: {e}", file=sys.stderr)
         self.auto_procs.clear()

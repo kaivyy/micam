@@ -227,15 +227,11 @@ Compiles recent recordings into a timelapse MP4 video.
 
 ## 5. Xiaomi Cloud Authentication
 
-### `POST /api/auth/login`
-Authenticates against Xiaomi Singapore cloud servers (`sg`) to retrieve or renew session credentials.
-- **Payload:** `{"username": "...", "password": "..."}`
-- **Response:** `{"status": 200, "response": "..."}`
+### `POST /api/auth/login` (Deprecated — `410 Gone`)
+Legacy password-based Xiaomi authentication has been retired. Returns `410 Gone`. Use the QR Setup Wizard (`POST /api/wizard/start`) instead.
 
-### `POST /api/auth/verify_otp`
-Submits 2FA one-time verification code when prompted by Xiaomi security checks.
-- **Payload:** `{"code": "123456"}`
-- **Response:** `{"success": true, "status": 200}`
+### `POST /api/auth/verify_otp` (Deprecated — `410 Gone`)
+Legacy 2FA OTP forwarding endpoint has been retired. Returns `410 Gone`. Use the QR Setup Wizard (`POST /api/wizard/start`) instead.
 
 ### `GET /api/auth/reload_streams`
 Triggers go2rtc to reload live streams from configuration.
@@ -252,7 +248,9 @@ Returns current YouTube streaming status and configuration. Stream key is masked
 ```json
 {
   "active": false,
+  "reconnecting": false,
   "paused_by_standby": false,
+  "fail_count": 0,
   "stream_key_set": true,
   "masked_key": "abcd••••5678",
   "lens": "both",
@@ -344,12 +342,33 @@ Instantly terminates active go2rtc camera sessions on demand, freeing all P2P ch
 
 ## 8. Security & Validation Controls
 
-- **Token Redaction:** `GET /api/status`, `GET /api/wizard/devices`, and `POST /api/wizard/save` automatically strip the 32-character MIIO hardware encryption token (`token`) and Xiaomi `pass_token` before returning JSON payloads.
-- **CSRF / Same-Origin Protection:** All mutating endpoints (`POST`, `DELETE`, `OPTIONS`) validate the `Origin` header when present and reject cross-origin browser requests (`403 Forbidden`).
-- **Config Injection Defense (`POST /api/wizard/save`):** All camera fields are validated via `sanitize_camera_data()` (`ipaddress.ip_address` for IP, strict regex for `did`, `model`, `region`, `token`, `user_id`, and `pass_token`). When a camera is already paired, `/api/wizard/save` rejects unauthenticated attempts to overwrite configuration with an unauthorized `did` (`403 Forbidden`).
+- **Token Redaction & File Permissions:** `GET /api/status`, `GET /api/wizard/devices`, and `POST /api/wizard/save` automatically strip the 32-character MIIO hardware encryption token (`token`) and Xiaomi `pass_token` before returning JSON payloads. Secret configs (`.env`, `go2rtc.yaml`, `youtube_config.json`, backups) enforce `0600` file mode.
+- **CSRF / Same-Origin Protection & Request Bounds:** All mutating endpoints (`POST`, `DELETE`, `OPTIONS`) validate the `Origin` header when present (`403 Forbidden` on cross-origin) and enforce valid non-negative integer `Content-Length` (`<= 65536`, `400`/`413` on invalid payloads). Server request threads are bounded (`BoundedSemaphore(64)`) with `15s` default and `60s` playback socket timeouts.
+- **Strict Filename & Config Injection Defense:** Video streaming and deletion validate filenames against `^[A-Za-z0-9][A-Za-z0-9._-]*\.mp4$` with `os.path.realpath` directory containment. Setup Wizard saves validate camera fields via `sanitize_camera_data()` and reject unauthorized DID overwrites (`403`).
 - **YouTube Stream Key, Telegram SSRF & DVR Directory Lock:** `POST /api/youtube/start` and `POST /api/youtube/config` require `stream_key` to match `^[A-Za-z0-9_-]{4,128}$`. `POST /api/telegram/test` validates `bot_token` (`^[0-9]{5,16}:[A-Za-z0-9_-]{20,64}$`) and `chat_id` (`^(-?[0-9]{1,24}|@[A-Za-z0-9_]{5,64})$`). `POST /api/record/settings` locks `storage_dir` to the server's configured `CCTV_STORAGE_DIR`.
-- **`go2rtc` Gateway Hardening (`:1984` & `127.0.0.1:8554`):**
+- **`go2rtc` Gateway & Reverse Proxy Hardening (`:1984`, `:1985`, `127.0.0.1:8554`):**
   - `app.modules` whitelist (`api`, `ws`, `rtsp`, `webrtc`, `mp4`, `mjpeg`, `xiaomi`) disables `exec`, `echo`, `expr`, `ffmpeg` stream redirector, `http`, `ngrok`, `pinggy`, and `debug` at process startup.
-  - `api.allow_paths` restricts routes strictly to `/api/ws`, `/api/webrtc`, `/api/frame.jpeg`, and `/api/restart` (disabling `/api/config`, `/api/streams`, `/api/xiaomi`, `/api/exit`, `/api/log`, and the `:1984` web config editor).
+  - `api.allow_paths` restricts routes strictly to `/api/ws`, `/api/webrtc`, `/api/frame.jpeg`, and `/api/restart`; wildcard `origin: "*"` is removed; same-host WebSocket `CheckOrigin` compares hostnames ignoring port and rejects foreign origins (`403`).
   - `exec.allow_paths` and `echo.allow_paths` are locked to `["/nonexistent/disabled"]`.
-  - Dynamic stream mutation (`PUT`, `PATCH`, `POST`, `DELETE` on `/api/streams` and ad-hoc `GetOrPatch` query creation) is disabled, RTSP `ANNOUNCE` push is blocked, and control endpoints (`/api/restart`, `/api/xiaomi`) are restricted strictly to `127.0.0.1` / `::1`.
+  - Dynamic stream mutation (`PUT`, `PATCH`, `POST`, `DELETE` on `/api/streams` and ad-hoc `GetOrPatch` query creation) is disabled, RTSP `ANNOUNCE` push is blocked, and loopback-only handlers (`/api/restart`, `/api/exit`, `/api/log`, `/api/config`, `/api/xiaomi`) enforce `IsDirectLoopback` (rejecting forwarded `X-Forwarded-For`, `X-Real-IP`, `Forwarded` headers).
+  - Nginx `:1985` reverse proxy allows only exact-match `/api/ws` and `/api/webrtc`, returning `403` for all other routes.
+
+---
+
+## 9. Opt-in Dashboard PIN Session Guard (`CCTV_PIN`)
+
+When `CCTV_PIN` is set in `.env`, all mutating `POST` and `DELETE` endpoints require an authenticated session cookie (except `/api/pin/verify` and `/api/pin/lock`). When `CCTV_PIN` is unset/empty, LAN access works without a PIN gate.
+
+### `GET /api/pin/status`
+Returns whether server-side PIN enforcement is active and whether the current request session cookie is unlocked.
+- **Response:** `{"pin_enabled": true, "unlocked": false}`
+
+### `POST /api/pin/verify`
+Validates the PIN against `CCTV_PIN` using constant-time HMAC comparison, issuing an HMAC-SHA256 `cctv_pin_session` cookie (`HttpOnly; SameSite=Strict`, plus `Secure` over HTTPS). Rate-limited to 5 consecutive failures per client IP (locks out for 60s with HTTP `429`).
+- **Payload:** `{"pin": "123456"}`
+- **Response (200 OK):** `{"success": true, "pin_enabled": true, "unlocked": true}`
+- **Errors:** `403 Forbidden` (wrong PIN), `429 Too Many Requests` (rate-limit lockout).
+
+### `POST /api/pin/lock`
+Clears the active `cctv_pin_session` cookie (`Max-Age=0`) and re-locks mutating routes until re-verified.
+- **Response:** `{"success": true, "pin_enabled": true, "unlocked": false}`

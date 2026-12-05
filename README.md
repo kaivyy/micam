@@ -100,12 +100,12 @@ To stop the background services:
   * AI Detection toggles: Motion, Human, and Vehicle analytics.
   * Remote device reboot directly from browser.
 
-* **YouTube Live Streaming Relay (Alternative Cloud DVR):**
-  * Stream camera feeds directly to YouTube Live in native 2.5K, 1080p, or 720p.
+* **YouTube Live Streaming Relay (24/7 Cloud Broadcast):**
+  * Stream camera feeds directly to YouTube Live in native 2.5K, 1080p, or 720p with **full real-time RTSP ingest** (low-delay demuxer flags, bounded `FPS_BOTH = 20`, `-threads 2` CPU cap, normalized dual-lens timestamps, and `-force_key_frames` keyframes).
   * **Dual-Lens Unified Live Broadcast**: Broadcast both lenses simultaneously into a single live stream with customizable layouts (**Side-by-Side**, **Vertical Stack**, or **Picture-in-Picture** with custom corner placement, scaling, and lens swap).
-  * In-browser setup modal with step-by-step guidance button for acquiring YouTube Stream Key.
-  * Built-in silent audio generator option to safeguard private residential live broadcasts from automated Content ID copyright takedowns.
-  * Resilient background supervisor process with automated reconnection during network hiccups.
+  * In-browser setup modal with step-by-step guidance button for acquiring YouTube Stream Key and live `LIVE` / `RECONNECTING` / `STANDBY` indicators.
+  * Built-in silent audio generator option (`anullsrc` paced with `-re`) to safeguard private residential live broadcasts from automated Content ID copyright takedowns.
+  * **24/7 Browser-Independent Continuity**: Resilient background supervisor with endless exponential backoff (`5s–60s`) keeps broadcasting even when browser tabs are closed or enter local browser idle standby (`isLocalIdleStandby`).
   * 100% internal loopback: Ingests from local RTSP endpoints (`rtsp://127.0.0.1:8554`), consuming zero additional camera hardware P2P slots.
   * Zero command-line configuration required &mdash; managed entirely from the dashboard UI.
 
@@ -116,14 +116,14 @@ To stop the background services:
   * Seamless iOS Safari / Android "Add to Home Screen" standalone app experience.
   * Resilient background tab handling with 30-second grace window and last-frame poster hold to eliminate jarring black screen reloads.
   * Touch targets $\ge 44\times44\text{px}$ adhering to clean anti-slop ergonomics.
-  * PIN guard keypad lock screen for shared workstation security.
+  * Opt-in server-side `CCTV_PIN` guard (`/api/pin/*`, HMAC-SHA256 `HttpOnly` cookie, 5-failure rate lockout) replacing static client-side PIN locks.
 
 * **Hardened Local Security Architecture:**
-  * **Zero Arbitrary Command Execution:** `go2rtc` gateway enforces `app.modules` whitelist (disabling `exec`, `echo`, `expr`, `ffmpeg` stream redirector, `http`, and `debug` modules), `api.allow_paths` (disabling `/api/config`, `/api/streams`, and `/api/exit`), `exec.allow_paths: ["/nonexistent/disabled"]`, read-only `GetOrPatch`, and loopback-only control APIs (`127.0.0.1`).
-  * **Zero-Window Startup Sanitizer:** `start.sh` and `server.py` automatically bootstrap or upgrade `go2rtc.yaml` via `ensure_hardened_go2rtc_yaml()` before launching `go2rtc` and scrub any unauthorized `exec:`/`echo:`/`expr:` lines.
-  * **Strict Config & Input Sanitization:** Setup Wizard and REST endpoints validate IPv4/IPv6 addresses (`ipaddress.ip_address`), device IDs, YouTube stream keys, and Telegram bot credentials to prevent YAML, `.env`, SSRF, or path-traversal injection.
-  * **Credential Redaction & CSRF Protection:** Hardware MIIO tokens are redacted from all API responses, dotfiles are blocked (`403`), and mutating endpoints enforce same-origin verification.
-  * *Deployment Note:* Designed for local LAN or private VPN (**Tailscale**). Do not expose ports `8088`, `1984`, or `8554` directly to the public internet.
+  * **Zero Arbitrary Command Execution & Proxy Spoof Defense:** `go2rtc` gateway enforces `app.modules` whitelist (disabling `exec`, `echo`, `expr`, `ffmpeg` stream redirector, `http`, and `debug` modules), `api.allow_paths` (disabling `/api/config`, `/api/streams`, and `/api/exit`), `exec.allow_paths: ["/nonexistent/disabled"]`, read-only `GetOrPatch`, same-host cross-port WebSocket `CheckOrigin` validation (no wildcard `origin: "*"`), and `IsDirectLoopback` checks blocking proxy-forwarded headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`) on loopback control handlers.
+  * **Zero-Window Startup Sanitizer & Least-Privilege Files:** `start.sh` and `server.py` automatically bootstrap or upgrade `go2rtc.yaml` via `ensure_hardened_go2rtc_yaml()` before launching `go2rtc`, scrub unauthorized `exec:`/`echo:`/`expr:` lines, and enforce `0600` permissions on `.env`, `go2rtc.yaml`, `youtube_config.json`, and backup configs.
+  * **Strict Config, Payload & Concurrency Hardening:** Setup Wizard and REST endpoints validate IPv4/IPv6 addresses (`ipaddress.ip_address`), device IDs, YouTube stream keys, MP4 filenames (`realpath` containment), non-negative `Content-Length` bounds, and Telegram bot credentials; legacy password endpoints return `410 Gone`; `ThreadedTCPServer` bounds concurrent handlers via `BoundedSemaphore(64)` with socket timeouts and clean signal shutdown.
+  * **Credential Redaction, XSS Defense & CSRF Protection:** Hardware MIIO tokens are redacted from all API responses, dotfiles are blocked (`403`), frontend logs/tables escape dynamic values cleanly, and mutating endpoints enforce same-origin verification.
+  * *Deployment Note:* Designed for local LAN or private VPN (**Tailscale**). When proxying WSS on `:1985` via Nginx, restrict routes strictly to `/api/ws` and `/api/webrtc` (`403` elsewhere). Do not expose ports `8088`, `1984`, or `8554` directly to the public internet.
 
 ---
 
@@ -145,8 +145,8 @@ To stop the background services:
 
 | Feed | Local RTSP Stream | WebRTC Web Endpoint |
 | :--- | :--- | :--- |
-| **Primary Lens (Left / Wide)** | `rtsp://<SERVER_IP>:8554/cctv_lensa_kiri` | `http://<SERVER_IP>:1984/stream.html?src=cctv_lensa_kiri` |
-| **Secondary Lens (Right / PTZ)** | `rtsp://<SERVER_IP>:8554/cctv_lensa_kanan` | `http://<SERVER_IP>:1984/stream.html?src=cctv_lensa_kanan` |
+| **Primary Lens (Left / Wide)** | `rtsp://127.0.0.1:8554/cctv_lensa_kiri` | `/api/ws?src=cctv_lensa_kiri` (via dashboard `:8088`) |
+| **Secondary Lens (Right / PTZ)** | `rtsp://127.0.0.1:8554/cctv_lensa_kanan` | `/api/ws?src=cctv_lensa_kanan` (via dashboard `:8088`) |
 
 *For complete Home Assistant and Frigate configuration examples, see [docs/NVR_INTEGRATION.md](docs/NVR_INTEGRATION.md).*
 
@@ -167,9 +167,10 @@ flowchart TD
 
     subgraph Host ["micam Host Server"]
         Wizard["xiaomi_wizard.py<br>(Multi-Region Scanner)"]
-        ConfigFile["Auto-Generated Config<br>(.env & go2rtc.yaml)"]
-        Gateway["go2rtc Gateway<br>(WebRTC & RTSP Demuxer)"]
+        ConfigFile["Auto-Generated Config<br>(.env & go2rtc.yaml, 0600)"]
+        Gateway["go2rtc Gateway<br>(WebRTC & Loopback RTSP)"]
         DVREngine["FFmpeg DVR Engine<br>(Stream-Copy & Auto-Retention)"]
+        YTRelay["youtube_streamer.py<br>(24/7 RTMPS Broadcast Relay)"]
         LocalServer["server.py REST API<br>(Hardware MIIO RPC AES-128)"]
     end
 
@@ -181,9 +182,10 @@ flowchart TD
     MiCloud -->|Encrypted Tokens| Wizard
     Wizard -->|Writes Configuration| ConfigFile
     ConfigFile -->|Reloads Streams| Gateway
-    Camera -->|Local P2P RTSP Stream| Gateway
+    Camera -->|Shared P2P Video| Gateway
     Gateway -->|Sub-Second WebRTC| Browser
     Gateway -->|Direct RTSP Ingestion| DVREngine
+    Gateway -->|Low-Delay Loopback RTSP| YTRelay
     Browser -->|MIIO Controls: Light, Siren, IR| LocalServer
     LocalServer -->|Encrypted UDP Packets| Camera
 ```

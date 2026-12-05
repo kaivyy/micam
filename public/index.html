@@ -3253,7 +3253,7 @@
       <div class="yt-active-banner" id="ytActiveBanner" style="display: none;">
         <div class="yt-pulse-live"></div>
         <div style="flex: 1;">
-          <div style="font-weight: 600; font-size: 0.85rem; color: #f87171;">Sedang Mengudara di YouTube</div>
+          <div id="ytBannerTitle" style="font-weight: 600; font-size: 0.85rem; color: #f87171;">Sedang Mengudara di YouTube</div>
           <div style="font-size: 0.75rem; color: var(--text-muted);">Durasi: <span id="ytUptimeVal" style="color: #fff; font-family: monospace;">00:00:00</span></div>
         </div>
         <a href="https://studio.youtube.com/channel/live_streaming" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline" style="font-size: 0.72rem; padding: 0.25rem 0.5rem;">Buka Studio &nearr;</a>
@@ -3419,28 +3419,35 @@
         <h3 id="pinHeading">Proteksi PIN Dashboard</h3>
         <button class="modal-close" onclick="closePinModal()" aria-label="Tutup">&times;</button>
       </div>
-      <p style="font-size: 0.8rem; color: var(--text-muted);">Masukkan 4 digit PIN untuk verifikasi akses:</p>
+      <p id="pinModalSubtitle" style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 0.5rem;">Masukkan PIN keamanan untuk verifikasi akses:</p>
+      <div id="pinModalStatus" style="min-height: 1.2rem; font-size: 0.76rem; color: var(--text-muted); margin-bottom: 0.5rem;"></div>
       <div class="pin-display">
         <div class="pin-dot" id="dot0"></div>
         <div class="pin-dot" id="dot1"></div>
         <div class="pin-dot" id="dot2"></div>
         <div class="pin-dot" id="dot3"></div>
+        <div class="pin-dot" id="dot4"></div>
+        <div class="pin-dot" id="dot5"></div>
       </div>
       <div class="keypad-grid">
-        <button class="keypad-btn" onclick="pressPin('1')">1</button>
-        <button class="keypad-btn" onclick="pressPin('2')">2</button>
-        <button class="keypad-btn" onclick="pressPin('3')">3</button>
-        <button class="keypad-btn" onclick="pressPin('4')">4</button>
-        <button class="keypad-btn" onclick="pressPin('5')">5</button>
-        <button class="keypad-btn" onclick="pressPin('6')">6</button>
-        <button class="keypad-btn" onclick="pressPin('7')">7</button>
-        <button class="keypad-btn" onclick="pressPin('8')">8</button>
-        <button class="keypad-btn" onclick="pressPin('9')">9</button>
-        <button class="keypad-btn" style="font-size: 0.85rem;" onclick="clearPin()">C</button>
-        <button class="keypad-btn" onclick="pressPin('0')">0</button>
-        <button class="keypad-btn" style="font-size: 0.85rem;" onclick="backspacePin()" aria-label="Hapus Digit Terakhir">
+        <button type="button" class="keypad-btn" onclick="pressPin('1')">1</button>
+        <button type="button" class="keypad-btn" onclick="pressPin('2')">2</button>
+        <button type="button" class="keypad-btn" onclick="pressPin('3')">3</button>
+        <button type="button" class="keypad-btn" onclick="pressPin('4')">4</button>
+        <button type="button" class="keypad-btn" onclick="pressPin('5')">5</button>
+        <button type="button" class="keypad-btn" onclick="pressPin('6')">6</button>
+        <button type="button" class="keypad-btn" onclick="pressPin('7')">7</button>
+        <button type="button" class="keypad-btn" onclick="pressPin('8')">8</button>
+        <button type="button" class="keypad-btn" onclick="pressPin('9')">9</button>
+        <button type="button" class="keypad-btn" style="font-size: 0.85rem;" onclick="clearPin()">C</button>
+        <button type="button" class="keypad-btn" onclick="pressPin('0')">0</button>
+        <button type="button" class="keypad-btn" style="font-size: 0.85rem;" onclick="backspacePin()" aria-label="Hapus Digit Terakhir">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:18px;height:18px;display:inline-block;vertical-align:middle;"><path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"></path><line x1="18" y1="9" x2="12" y2="15"></line><line x1="12" y1="9" x2="18" y2="15"></line></svg>
         </button>
+      </div>
+      <div style="display: flex; gap: 0.5rem; margin-top: 0.75rem;">
+        <button type="button" class="btn btn-primary" id="btnSubmitPin" onclick="verifyPin()" style="flex: 1;">Verifikasi PIN</button>
+        <button type="button" class="btn btn-outline" id="btnLockPin" onclick="lockPinSession()" style="display: none;">Kunci Sesi</button>
       </div>
     </div>
   </div>
@@ -4325,12 +4332,26 @@
       }, 100);
     });
 
+    function escapeHtml(str) {
+      return String(str ?? '').replace(/[&<>"']/g, ch => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+      }[ch]));
+    }
+
     const consoleBox = document.getElementById('consoleBox');
     function log(msg) {
       const now = new Date().toTimeString().split(' ')[0];
       const line = document.createElement('div');
       line.className = 'console-line';
-      line.innerHTML = `<span class="console-time">[${now}]</span> ${msg}`;
+      const timeSpan = document.createElement('span');
+      timeSpan.className = 'console-time';
+      timeSpan.textContent = `[${now}] `;
+      line.appendChild(timeSpan);
+      line.appendChild(document.createTextNode(String(msg ?? '')));
       consoleBox.appendChild(line);
       consoleBox.scrollTop = consoleBox.scrollHeight;
     }
@@ -4416,10 +4437,18 @@
     }
 
     let isStreamStandby = false;
+    let isLocalIdleStandby = false;
 
     function toggleStreamStandby(explicitMode) {
       const targetState = (typeof explicitMode === 'boolean') ? explicitMode : !isStreamStandby;
-      applyStandbyState(targetState);
+      if (targetState && currentYtStatus && (currentYtStatus.active || currentYtStatus.reconnecting)) {
+        const proceed = confirm(
+          'Siaran YouTube Live sedang aktif. Mengaktifkan Bebaskan Kamera akan menghentikan sementara siaran YouTube & rekaman server. Lanjutkan?'
+        );
+        if (!proceed) return;
+      }
+      isLocalIdleStandby = false;
+      applyStandbyState(targetState, 'global');
       fetch('/api/streams/standby', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -4427,9 +4456,10 @@
       }).catch(() => {});
     }
 
-    function applyStandbyState(active) {
+    function applyStandbyState(active, source = 'global') {
       if (isStreamStandby === active) return;
       isStreamStandby = Boolean(active);
+      if (!isStreamStandby) isLocalIdleStandby = false;
       const btn = document.getElementById('btnToggleStandby');
       const txt = document.getElementById('txtStandbyState');
       const txtMobile = document.getElementById('txtStandbyStateMobile');
@@ -4445,7 +4475,11 @@
         if (drawerTxt) drawerTxt.textContent = 'Lanjutkan Live Streaming';
         if (overlayLeft) overlayLeft.style.display = 'flex';
         if (overlayRight) overlayRight.style.display = 'flex';
-        log('Mode Standby aktif: Kuota kamera bebas untuk aplikasi Xiaomi Home');
+        if (source === 'idle') {
+          log('Mode Siaga Lokal aktif: preview browser dijeda (YouTube Live & rekaman server tetap berjalan)');
+        } else {
+          log('Mode Standby aktif: Kuota kamera bebas untuk aplikasi Xiaomi Home');
+        }
       } else {
         if (btn) btn.classList.remove('standby-active');
         if (txt) txt.textContent = 'Bebaskan Kamera';
@@ -4479,8 +4513,9 @@
 
       idleTimer = setTimeout(() => {
         if (!isStreamStandby && !document.hidden) {
-          log(`Siaga otomatis aktif setelah ${idleTimeoutMinutes} menit tidak ada aktivitas. Kuota kamera dibebaskan.`);
-          toggleStreamStandby(true);
+          log(`Siaga lokal otomatis aktif setelah ${idleTimeoutMinutes} menit tidak ada aktivitas. Siaran YouTube/rekaman server tidak terganggu.`);
+          isLocalIdleStandby = true;
+          applyStandbyState(true, 'idle');
         }
       }, idleTimeoutMinutes * 60 * 1000);
     }
@@ -4882,20 +4917,43 @@
       const badge = document.getElementById('ytStatusBadge');
       const headerDot = document.getElementById('ytHeaderDot');
       const banner = document.getElementById('ytActiveBanner');
+      const bannerTitle = document.getElementById('ytBannerTitle');
       const uptimeVal = document.getElementById('ytUptimeVal');
       const btnStream = document.getElementById('btnToggleYtStream');
       const keySavedBadge = document.getElementById('ytKeySavedBadge');
+      const ytRunning = Boolean(status.active || status.reconnecting);
 
-      if (headerDot) headerDot.style.display = status.active ? 'inline-block' : 'none';
+      if (headerDot) headerDot.style.display = ytRunning ? 'inline-block' : 'none';
 
       if (badge) {
-        badge.textContent = status.active ? 'LIVE' : 'OFFLINE';
-        badge.classList.toggle('is-live', status.active);
+        if (status.reconnecting) {
+          badge.textContent = 'RECONNECTING';
+          badge.classList.add('is-live');
+        } else if (status.active) {
+          badge.textContent = 'LIVE';
+          badge.classList.add('is-live');
+        } else if (status.paused_by_standby) {
+          badge.textContent = 'STANDBY';
+          badge.classList.remove('is-live');
+        } else {
+          badge.textContent = 'OFFLINE';
+          badge.classList.remove('is-live');
+        }
       }
 
-      if (banner) banner.style.display = status.active ? 'flex' : 'none';
+      if (banner) banner.style.display = ytRunning ? 'flex' : 'none';
+      if (bannerTitle) {
+        if (status.reconnecting) {
+          const tries = status.fail_count ? ` (#${status.fail_count})` : '';
+          bannerTitle.textContent = `Menyambung ulang ke YouTube${tries}...`;
+          bannerTitle.style.color = '#fbbf24';
+        } else {
+          bannerTitle.textContent = 'Sedang Mengudara di YouTube';
+          bannerTitle.style.color = '#f87171';
+        }
+      }
 
-      if (status.active) {
+      if (ytRunning) {
         ytUptimeSec = status.uptime_sec || 0;
         if (uptimeVal) uptimeVal.textContent = formatDuration(ytUptimeSec);
         if (!ytUptimeInterval) {
@@ -4913,7 +4971,7 @@
 
       if (btnStream) {
         btnStream.disabled = false;
-        if (status.active) {
+        if (ytRunning) {
           btnStream.textContent = 'Hentikan Siaran YouTube';
           btnStream.style.background = '#334155';
           btnStream.style.borderColor = '#475569';
@@ -5018,7 +5076,7 @@
 
       if (btn) btn.disabled = true;
 
-      if (currentYtStatus.active) {
+      if (currentYtStatus.active || currentYtStatus.reconnecting) {
         if (btn) btn.textContent = 'Menghentikan Siaran...';
         try {
           const res = await fetch('/api/youtube/stop', { method: 'POST' });
@@ -5052,6 +5110,8 @@
           if (data.success) {
             if (data.status) updateYouTubeUI(data.status);
             if (keyInput) keyInput.value = '';
+            isLocalIdleStandby = false;
+            fetchStatus();
             log('Siaran langsung ke YouTube Live berhasil dimulai.');
           } else {
             alert('Gagal memulai siaran: ' + (data.message || 'Error tidak diketahui'));
@@ -5135,44 +5195,120 @@
       }
     }
 
-    // --- PIN Protection Modal ---
+    // --- PIN Protection Modal (Backend Session Cookie via /api/pin/*) ---
     const pinModal = document.getElementById('pinModal');
     let enteredPin = '';
-    const CORRECT_PIN = '1234';
+    let pinGuardState = { pin_enabled: false, unlocked: true };
 
-    function openPinModal() {
+    async function fetchPinStatus() {
+      try {
+        const res = await fetch('/api/pin/status');
+        if (res.ok) {
+          pinGuardState = await res.json();
+        }
+      } catch (e) {
+        // Ignore transient offline error
+      }
+      syncPinModalState();
+      return pinGuardState;
+    }
+
+    function syncPinModalState(msg, isError = false) {
+      const subtitle = document.getElementById('pinModalSubtitle');
+      const statusEl = document.getElementById('pinModalStatus');
+      const lockBtn = document.getElementById('btnLockPin');
+      const submitBtn = document.getElementById('btnSubmitPin');
+
+      if (!pinGuardState.pin_enabled) {
+        if (subtitle) subtitle.textContent = 'Proteksi PIN server sedang nonaktif.';
+        if (statusEl) {
+          statusEl.style.color = 'var(--text-muted)';
+          statusEl.textContent = msg || 'Setel CCTV_PIN di .env server untuk mengaktifkan kunci PIN.';
+        }
+        if (lockBtn) lockBtn.style.display = 'none';
+        if (submitBtn) submitBtn.disabled = true;
+      } else if (pinGuardState.unlocked) {
+        if (subtitle) subtitle.textContent = 'Sesi dashboard saat ini terbuka.';
+        if (statusEl) {
+          statusEl.style.color = isError ? '#ef4444' : 'var(--accent)';
+          statusEl.textContent = msg || 'Akses kontrol dashboard terverifikasi.';
+        }
+        if (lockBtn) lockBtn.style.display = 'inline-flex';
+        if (submitBtn) submitBtn.disabled = false;
+      } else {
+        if (subtitle) subtitle.textContent = 'Masukkan PIN keamanan server untuk membuka kontrol:';
+        if (statusEl) {
+          statusEl.style.color = isError ? '#ef4444' : 'var(--text-muted)';
+          statusEl.textContent = msg || 'Kontrol dan pengaturan sensitif terkunci.';
+        }
+        if (lockBtn) lockBtn.style.display = 'none';
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    }
+
+    async function openPinModal(noticeMsg = '') {
       enteredPin = '';
       updatePinDisplay();
       pinModal.classList.add('open');
+      await fetchPinStatus();
+      if (noticeMsg) syncPinModalState(noticeMsg, true);
     }
     function closePinModal() { pinModal.classList.remove('open'); }
     pinModal.addEventListener('click', (e) => { if (e.target === pinModal) closePinModal(); });
 
     function pressPin(digit) {
-      if (enteredPin.length < 4) {
+      if (enteredPin.length < 12) {
         enteredPin += digit;
         updatePinDisplay();
-        if (enteredPin.length === 4) {
-          setTimeout(verifyPin, 150);
-        }
       }
     }
     function clearPin() { enteredPin = ''; updatePinDisplay(); }
     function backspacePin() { enteredPin = enteredPin.slice(0, -1); updatePinDisplay(); }
     function updatePinDisplay() {
-      for (let i = 0; i < 4; i++) {
+      const filledCount = Math.min(enteredPin.length, 6);
+      for (let i = 0; i < 6; i++) {
         const dot = document.getElementById(`dot${i}`);
-        if (i < enteredPin.length) dot.classList.add('filled');
+        if (!dot) continue;
+        if (i < filledCount) dot.classList.add('filled');
         else dot.classList.remove('filled');
       }
     }
-    function verifyPin() {
-      if (enteredPin === CORRECT_PIN) {
-        alert('PIN Berhasil! Kunci dashboard dibuka.');
-        closePinModal();
-      } else {
-        alert('PIN Salah! Coba lagi.');
+    async function verifyPin() {
+      if (!enteredPin) {
+        syncPinModalState('Masukkan PIN terlebih dahulu.', true);
+        return;
+      }
+      try {
+        const res = await fetch('/api/pin/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: enteredPin })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          pinGuardState = { pin_enabled: Boolean(data.pin_enabled), unlocked: true };
+          clearPin();
+          syncPinModalState('PIN terverifikasi. Kunci sesi dibuka.');
+          log('Sesi PIN dashboard berhasil diverifikasi.');
+          setTimeout(closePinModal, 350);
+        } else {
+          clearPin();
+          syncPinModalState(data.error || 'PIN salah.', true);
+        }
+      } catch (e) {
+        syncPinModalState('Gagal menghubungi server untuk verifikasi PIN.', true);
+      }
+    }
+    async function lockPinSession() {
+      try {
+        const res = await fetch('/api/pin/lock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const data = await res.json();
+        pinGuardState = { pin_enabled: Boolean(data.pin_enabled), unlocked: Boolean(data.unlocked) };
         clearPin();
+        syncPinModalState('Sesi dashboard dikunci kembali.');
+        log('Sesi PIN dashboard dikunci.');
+      } catch (e) {
+        syncPinModalState('Gagal mengunci sesi.', true);
       }
     }
 
@@ -5527,35 +5663,41 @@
         return;
       }
 
-      container.innerHTML = filtered.map(item => `
+      container.innerHTML = filtered.map((item, idx) => `
         <div class="rec-card">
           <div class="rec-info">
             <div class="rec-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-8 12.5v-9l6 4.5-6 4.5z"/></svg>
             </div>
             <div class="rec-meta">
-              <h4>${item.filename}
-                <span class="badge-mode ${item.mode === 'Manual' ? 'badge-mode-manual' : 'badge-mode-auto'}">${item.mode}</span>
+              <h4>${escapeHtml(item.filename)}
+                <span class="badge-mode ${item.mode === 'Manual' ? 'badge-mode-manual' : 'badge-mode-auto'}">${escapeHtml(item.mode)}</span>
               </h4>
-              <p>${item.lens} • ${item.created_str} • ${item.size_formatted}</p>
+              <p>${escapeHtml(item.lens)} &bull; ${escapeHtml(item.created_str)} &bull; ${escapeHtml(item.size_formatted)}</p>
             </div>
           </div>
           <div class="rec-card-actions">
-            <button class="btn-action-sm btn-action-play" onclick='playRecording(${JSON.stringify(item)})' aria-label="Putar Video">
+            <button type="button" class="btn-action-sm btn-action-play" data-rec-idx="${idx}" aria-label="Putar Video">
               <span class="icon" style="width: 14px; height: 14px;"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></span>
               Putar
             </button>
-            <a class="btn-action-sm btn-action-dl" href="${item.download_url}" download title="Unduh File MP4" aria-label="Unduh File MP4">
+            <a class="btn-action-sm btn-action-dl" href="${escapeHtml(item.download_url)}" download title="Unduh File MP4" aria-label="Unduh File MP4">
               <span class="icon" style="width: 14px; height: 14px;"><svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg></span>
               Unduh
             </a>
-            <button class="btn-action-sm btn-action-del" onclick="deleteRecording('${item.filename}')" title="Hapus File" aria-label="Hapus File">
+            <button type="button" class="btn-action-sm btn-action-del" data-del-idx="${idx}" title="Hapus File" aria-label="Hapus File">
               <span class="icon" style="width: 14px; height: 14px;"><svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg></span>
               Hapus
             </button>
           </div>
         </div>
       `).join('');
+      container.querySelectorAll('.btn-action-play').forEach(btn => {
+        btn.onclick = () => playRecording(filtered[Number(btn.dataset.recIdx)]);
+      });
+      container.querySelectorAll('.btn-action-del').forEach(btn => {
+        btn.onclick = () => deleteRecording(filtered[Number(btn.dataset.delIdx)].filename);
+      });
     }
 
     // --- Status and Hardware Polling ---
@@ -5626,8 +5768,11 @@
           updateCameraBranding(data.camera);
         }
         if (data && typeof data.standby === 'boolean') {
-          if (data.standby !== isStreamStandby) {
-            applyStandbyState(data.standby);
+          if (data.standby && !isStreamStandby) {
+            isLocalIdleStandby = false;
+            applyStandbyState(true, 'global');
+          } else if (!data.standby && isStreamStandby && !isLocalIdleStandby) {
+            applyStandbyState(false, 'global');
           }
         }
         if (data.online) {
@@ -5949,11 +6094,11 @@
 
           wizardPollInterval = setInterval(pollWizardQrStatus, 2500);
         } else {
-          if (statusMsg) statusMsg.innerHTML = `<span style="color:#ef4444;">Gagal membuat QR: ${data.error || 'Server sibuk'}</span>`;
+          if (statusMsg) statusMsg.innerHTML = `<span style="color:#ef4444;">Gagal membuat QR: ${escapeHtml(data.error || 'Server sibuk')}</span>`;
           if (refreshBtn) refreshBtn.style.display = 'inline-block';
         }
       } catch (err) {
-        if (statusMsg) statusMsg.innerHTML = `<span style="color:#ef4444;">Koneksi error: ${err.message}</span>`;
+        if (statusMsg) statusMsg.innerHTML = `<span style="color:#ef4444;">Koneksi error: ${escapeHtml(err.message)}</span>`;
         if (refreshBtn) refreshBtn.style.display = 'inline-block';
       }
     }
@@ -6159,6 +6304,7 @@
       bindEvents();
     });
     fetchAuthStatus();
+    fetchPinStatus();
     checkFirstRunSetup();
     fetchStatus();
     loadRecordings();

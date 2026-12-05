@@ -1,10 +1,11 @@
+from collections import deque
+from datetime import datetime
 import json
 import os
 import re
 import subprocess
 import threading
 import time
-from datetime import datetime
 
 _RE_STREAM_KEY = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
 
@@ -38,7 +39,7 @@ LAYOUT_CHOICES = ("side", "stack", "pip")
 FIT_CHOICES = ("contain", "cover")
 PIP_CORNERS = ("tl", "tr", "bl", "br")
 PIP_MARGIN = 16
-FPS_BOTH = 25
+FPS_BOTH = 20
 
 # Canvas used when both lenses share one frame. Native is capped at 1080p
 # because two 2.5K H.265 decodes plus a larger encode overload a small host.
@@ -76,7 +77,7 @@ def build_both_filter(quality, layout, swap, fit, pip_corner, pip_size):
     """Return (filter_complex, bitrate, maxrate) for two lenses in one frame."""
     cw, ch, bitrate, maxrate = CANVAS.get(quality, CANVAS["native"])
     first, second = ("1:v", "0:v") if swap else ("0:v", "1:v")
-    fps = f"fps={FPS_BOTH}"
+    fps = f"setpts=PTS-STARTPTS,fps={FPS_BOTH}"
 
     if layout == "pip":
         sw = int(cw * pip_size / 100) // 2 * 2
@@ -86,7 +87,7 @@ def build_both_filter(quality, layout, swap, fit, pip_corner, pip_size):
         graph = (
             f"[{first}]{fps},{_fit_chain(cw, ch, fit)}[main];"
             f"[{second}]{fps},{_fit_chain(sw, sh, 'cover')}[small];"
-            f"[main][small]overlay={x}:{y}:shortest=0[v]"
+            f"[main][small]overlay={x}:{y}:shortest=0:eof_action=repeat[v]"
         )
     elif layout == "stack":
         cell_h = ch // 2 // 2 * 2
@@ -124,30 +125,50 @@ class YouTubeStreamer:
         self.started_at = None
         self.last_error = None
         self.paused_by_standby = False
+        self.fail_count = 0
+        self._stop_event = threading.Event()
+        self._generation = 0
         self.load_config()
 
-        if self.config.get("auto_start") and self.config.get("stream_key"):
-            self.start()
+        if self.config.get("auto_start") and validate_stream_key(self.config.get("stream_key", "")):
+            with self.lock:
+                self._launch_supervisor_locked(initial_delay=3.0)
 
     def load_config(self):
         try:
             if os.path.exists(CONFIG_FILE):
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     saved = json.load(f)
-                    self.config.update(saved)
+                    if isinstance(saved, dict):
+                        self.config.update(saved)
         except Exception as e:
             self.last_error = f"Error loading config: {e}"
 
     def save_config(self):
         try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            tmp_path = CONFIG_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=2)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, CONFIG_FILE)
         except Exception as e:
             self.last_error = f"Error saving config: {e}"
 
     def _get_stream_rtsp(self, lens):
         stream_name = STREAM_RIGHT if lens == "right" else STREAM_LEFT
         return f"rtsp://{RTSP_HOST}/{stream_name}"
+
+    def _rtsp_input_args(self, rtsp_url, queue_size):
+        return [
+            "-fflags", "+nobuffer+discardcorrupt+genpts",
+            "-flags", "low_delay",
+            "-analyzeduration", "1000000",
+            "-probesize", "1000000",
+            "-timeout", "10000000",
+            "-thread_queue_size", str(queue_size),
+            "-rtsp_transport", "tcp",
+            "-i", rtsp_url,
+        ]
 
     def _build_ffmpeg_cmd(self, stream_key, lens, quality, silent_audio):
         clean_key = stream_key.strip()
@@ -162,14 +183,15 @@ class YouTubeStreamer:
 
         if both:
             for name in (STREAM_LEFT, STREAM_RIGHT):
-                cmd.extend(["-thread_queue_size", "512", "-rtsp_transport", "tcp", "-i", f"rtsp://{RTSP_HOST}/{name}"])
+                cmd.extend(self._rtsp_input_args(f"rtsp://{RTSP_HOST}/{name}", 512))
         else:
-            cmd.extend(["-re", "-rtsp_transport", "tcp", "-i", self._get_stream_rtsp(lens)])
+            cmd.extend(self._rtsp_input_args(self._get_stream_rtsp(lens), 256))
 
         audio_index = 2 if both else 1
         if silent_audio:
-            cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
+            cmd.extend(["-re", "-thread_queue_size", "128", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
 
+        gop = str(FPS_BOTH * 2)
         if both:
             opts = normalize_layout_options(self.config)
             graph, bitrate, maxrate = build_both_filter(
@@ -177,7 +199,6 @@ class YouTubeStreamer:
             )
             cmd.extend(["-filter_complex", graph, "-b:v", bitrate, "-maxrate", maxrate, "-bufsize", maxrate])
             video_map = "[v]"
-            gop = str(FPS_BOTH * 2)
         else:
             if quality == "720p":
                 cmd.extend(["-vf", "scale=1280:-2", "-b:v", "1200k", "-maxrate", "1500k", "-bufsize", "1500k"])
@@ -187,17 +208,17 @@ class YouTubeStreamer:
                 # Native 2.5K (2304x1296)
                 cmd.extend(["-b:v", "2500k", "-maxrate", "3000k", "-bufsize", "3000k"])
             video_map = "0:v:0"
-            gop = "40"
 
         cmd.extend(
             [
                 "-c:v", "libx264",
                 "-preset", "ultrafast",
                 "-tune", "zerolatency",
-                "-threads", "3" if both else "2",
+                "-threads", "2",
                 "-g", gop,
                 "-keyint_min", gop,
                 "-sc_threshold", "0",
+                "-force_key_frames", "expr:gte(t,n_forced*2)",
                 "-pix_fmt", "yuv420p",
             ]
         )
@@ -207,8 +228,46 @@ class YouTubeStreamer:
         else:
             cmd.extend(["-map", video_map, "-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k", "-ar", "44100"])
 
-        cmd.extend(["-f", "flv", "-flvflags", "no_duration_filesize", rtmp_url])
+        cmd.extend([
+            "-max_muxing_queue_size", "1024",
+            "-rw_timeout", "15000000",
+            "-tcp_nodelay", "1",
+            "-f", "flv",
+            "-flvflags", "no_duration_filesize",
+            rtmp_url,
+        ])
         return cmd
+
+    def _launch_supervisor_locked(self, initial_delay=0.0):
+        self._generation += 1
+        gen = self._generation
+        self._stop_event.clear()
+        self.running = True
+        self.started_at = datetime.now()
+        self.last_error = None
+        self.fail_count = 0
+        self.supervisor_thread = threading.Thread(
+            target=self._supervisor_loop,
+            args=(gen, initial_delay),
+            daemon=True,
+        )
+        self.supervisor_thread.start()
+
+    @staticmethod
+    def _terminate_proc(proc):
+        if not proc or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def start(self, stream_key=None, lens=None, quality=None, silent_audio=None, auto_start=None, layout_options=None):
         with self.lock:
@@ -236,126 +295,145 @@ class YouTubeStreamer:
             if not validate_stream_key(key):
                 return False, "Format Stream Key YouTube tidak valid."
 
-            if self.running and self.process and self.process.poll() is None:
+            self.paused_by_standby = False
+            if self.running and self.supervisor_thread and self.supervisor_thread.is_alive():
                 return True, "Streaming YouTube sudah aktif."
 
-            self.running = True
-            self.started_at = datetime.now()
-            self.last_error = None
-
-            self.supervisor_thread = threading.Thread(target=self._supervisor_loop, daemon=True)
-            self.supervisor_thread.start()
+            self._launch_supervisor_locked()
             return True, "Streaming YouTube berhasil dimulai."
 
-    def _supervisor_loop(self):
-        fail_count = 0
-        while self.running:
-            key = self.config.get("stream_key", "").strip()
-            lens = self.config.get("lens", "left")
-            quality = self.config.get("quality", "native")
-            silent = self.config.get("silent_audio", True)
+    def _supervisor_loop(self, gen, initial_delay=0.0):
+        if initial_delay > 0 and self._stop_event.wait(initial_delay):
+            return
 
-            cmd = self._build_ffmpeg_cmd(key, lens, quality, silent)
-            start_t = time.time()
-            stderr_data = b""
-            exit_code = 0
-            try:
-                self.process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
-                _, stderr_data = self.process.communicate()
-                exit_code = self.process.returncode
-            except Exception as e:
-                self.last_error = f"FFmpeg execution failed: {e}"
-                exit_code = -1
+        while not self._stop_event.is_set():
+            proc = None
+            with self.lock:
+                if not self.running or self._generation != gen:
+                    break
+                key = self.config.get("stream_key", "").strip()
+                if not validate_stream_key(key):
+                    self.running = False
+                    self.last_error = "Stream Key YouTube tidak valid."
+                    break
+                lens = self.config.get("lens", "left")
+                quality = self.config.get("quality", "native")
+                silent = self.config.get("silent_audio", True)
+                cmd = self._build_ffmpeg_cmd(key, lens, quality, silent)
+                start_t = time.time()
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                    )
+                    self.process = proc
+                except Exception as e:
+                    self.last_error = f"FFmpeg execution failed: {e}"
+                    proc = None
+
+            err_tail = deque(maxlen=40)
+            exit_code = -1
+            if proc is not None:
+                try:
+                    if proc.stderr is not None:
+                        for line in proc.stderr:
+                            stripped = line.rstrip()
+                            if stripped:
+                                err_tail.append(stripped)
+                        try:
+                            proc.stderr.close()
+                        except Exception:
+                            pass
+                    exit_code = proc.wait()
+                except Exception as e:
+                    self.last_error = f"FFmpeg monitor failed: {e}"
+                    self._terminate_proc(proc)
+                    exit_code = -1
 
             elapsed = time.time() - start_t
-            if not self.running:
-                break
-
-            if elapsed > 60:
-                fail_count = 0
-            else:
-                fail_count += 1
-
-            err_msg = stderr_data.decode("utf-8", errors="replace").strip()[-300:] if stderr_data else ""
-            if exit_code != 0:
-                self.last_error = f"FFmpeg exit ({exit_code}): {err_msg}" if err_msg else f"FFmpeg exit code {exit_code}"
-
-            if fail_count >= 3:
-                with self.lock:
-                    self.running = False
+            with self.lock:
+                if self.process is proc:
                     self.process = None
-                break
+                if not self.running or self._generation != gen:
+                    break
 
-            time.sleep(5)
+                if elapsed > 60:
+                    self.fail_count = 0
+                else:
+                    self.fail_count += 1
+
+                err_msg = "\n".join(err_tail).strip()[-300:] if err_tail else ""
+                if proc is not None and exit_code != 0:
+                    self.last_error = f"FFmpeg exit ({exit_code}): {err_msg}" if err_msg else f"FFmpeg exit code {exit_code}"
+
+                if elapsed > 60:
+                    backoff = 2
+                else:
+                    backoff = min(60, 5 * (2 ** min(max(self.fail_count - 1, 0), 4)))
+
+            if self._stop_event.wait(backoff):
+                break
 
     def stop(self):
         with self.lock:
-            if not self.running and not self.process:
-                return True, "Streaming YouTube sudah tidak aktif."
-
+            was_active = self.running or self.process is not None or self.paused_by_standby
+            self._generation += 1
+            self._stop_event.set()
             self.running = False
             self.started_at = None
             self.paused_by_standby = False
+            self.fail_count = 0
             proc = self.process
             self.process = None
 
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            except Exception as e:
-                self.last_error = f"Error stopping FFmpeg: {e}"
-
+        self._terminate_proc(proc)
+        if not was_active:
+            return True, "Streaming YouTube sudah tidak aktif."
         return True, "Streaming YouTube berhasil dihentikan."
 
     def pause_for_standby(self):
         with self.lock:
             if self.running or (self.process and self.process.poll() is None):
                 self.paused_by_standby = True
+                self._generation += 1
+                self._stop_event.set()
                 self.running = False
+                self.fail_count = 0
                 proc = self.process
                 self.process = None
             else:
                 proc = None
 
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+        self._terminate_proc(proc)
 
     def resume_from_standby(self):
         with self.lock:
             if self.paused_by_standby:
                 self.paused_by_standby = False
                 key = self.config.get("stream_key", "").strip()
-                if key:
-                    self.running = True
-                    self.started_at = datetime.now()
-                    self.supervisor_thread = threading.Thread(target=self._supervisor_loop, daemon=True)
-                    self.supervisor_thread.start()
+                if validate_stream_key(key):
+                    if not (self.running and self.supervisor_thread and self.supervisor_thread.is_alive()):
+                        self._launch_supervisor_locked()
 
     def get_status(self):
         with self.lock:
             is_alive = bool(self.running and self.process and self.process.poll() is None)
+            reconnecting = bool(self.running and not is_alive)
             uptime_sec = 0
-            if is_alive and self.started_at:
+            if (is_alive or self.running) and self.started_at:
                 uptime_sec = int((datetime.now() - self.started_at).total_seconds())
 
             return {
                 "active": is_alive,
+                "reconnecting": reconnecting,
                 "paused_by_standby": self.paused_by_standby,
+                "fail_count": self.fail_count,
                 "stream_key_set": bool(self.config.get("stream_key")),
                 "masked_key": mask_stream_key(self.config.get("stream_key", "")),
                 "lens": self.config.get("lens", "left"),

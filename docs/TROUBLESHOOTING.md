@@ -121,8 +121,17 @@ This guide covers common setup issues, network edge cases, and performance tunin
   - **Idle / WebRTC Live View / Local DVR (`-c copy`):** ~0–3% CPU (no video transcoding).
   - **YouTube Live Broadcast (`libx264` encoding):** ~50–80% of 1 CPU core while YouTube Live is actively broadcasting.
 - **Built-in Security Protections:**
-  1. **`go2rtc` Command & Config Lockdown:** `go2rtc.yaml` and the patched `go2rtc` binary enforce `api.allow_paths` (disabling `/api/config` and `/api/exit`), `exec.allow_paths: ["ffmpeg"]` (blocking arbitrary shell commands), read-only `/api/streams` (`PUT`/`PATCH`/`DELETE` return `403 Forbidden`), and loopback-only access for `/api/restart` and `/api/xiaomi`.
-  2. **Setup Wizard & API Injection Defense:** `sanitize_camera_data()` validates IP addresses via `ipaddress.ip_address` and rejects any newline or YAML injection payloads on `POST /api/wizard/save`.
-  3. **Token Redaction & CSRF Protection:** MIIO 32-character hardware tokens are stripped from `/api/status` and `/api/wizard/devices`, and cross-origin `POST`/`DELETE` requests are blocked (`403 Forbidden`).
+  1. **`go2rtc` Command, Origin & Config Lockdown:** `go2rtc.yaml` and the patched `go2rtc` binary enforce `app.modules` whitelisting, `api.allow_paths` (disabling `/api/config`, `/api/streams`, and `/api/exit`), `exec.allow_paths: ["/nonexistent/disabled"]`, same-host WebSocket `CheckOrigin` validation (no wildcard `origin: "*"`), read-only `/api/streams`, and `IsDirectLoopback` checks on `/api/restart`, `/api/config`, and `/api/xiaomi` (rejecting forwarded proxy headers).
+  2. **Setup Wizard, PIN & API Injection Defense:** `sanitize_camera_data()` validates IP addresses via `ipaddress.ip_address` and rejects YAML/env injection on `POST /api/wizard/save`. Set `CCTV_PIN=<pin>` in `.env` and restart `cctv-dashboard` to enforce HMAC-SHA256 cookie auth (with 5-failure / 60s lockout) on all mutating `POST`/`DELETE` routes.
+  3. **Token Redaction, File Modes & CSRF Protection:** Secret configs use `0600` permissions, MIIO tokens are redacted from JSON responses, and cross-origin `POST`/`DELETE` requests are blocked (`403 Forbidden`).
 - **Deployment Best Practice:**
-  Never port-forward ports `8088`, `1984`, or `8554` directly to the public internet. Always keep `micam` inside your local LAN or behind an authenticated private VPN such as **Tailscale** (`tailnet only`).
+  Never port-forward ports `8088`, `1984`, or `8554` directly to the public internet. Always keep `micam` inside your local LAN or behind an authenticated private VPN such as **Tailscale** (`tailnet only`), and keep HTTPS `:1985` limited to WebSocket/WebRTC paths only.
+
+---
+
+## 8. YouTube Live 24/7 Continuity & Reconnect Behavior
+
+- **Closing or Idling the Browser Keeps YouTube Live Running:** YouTube Live runs as a server-side `ffmpeg` relay inside `server.py` pulling local RTSP (`127.0.0.1:8554`). Browser inactivity timeouts activate local idle standby (`isLocalIdleStandby`) to save browser/network bandwidth without calling global standby, and closing browser tabs leaves YouTube Live and server DVR untouched.
+- **Understanding Status Badges (`LIVE`, `RECONNECTING`, `STANDBY`):**
+  - **`RECONNECTING`:** Transient RTSP/RTMPS drop; `youtube_streamer.py` stays active 24/7 with exponential backoff (`5s–60s`) until the relay reconnects automatically.
+  - **`STANDBY`:** YouTube broadcast was paused intentionally via **Bebaskan Kamera (Standby)** (`POST /api/streams/standby` or `/api/streams/release`), which frees camera P2P slots for Mi Home and automatically resumes YouTube Live when global standby is deactivated.

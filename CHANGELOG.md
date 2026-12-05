@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-05
+
+### Security
+- **`go2rtc` Loopback Proxy Spoof Defense & Same-Host WS Origin Fix (`patches/go2rtc-v1.9.15-shared-session.patch`, `go2rtc.yaml`)**: Added `IsDirectLoopback(r)` across `/api/exit`, `/api/restart`, `/api/log`, `/api/config`, and `/api/xiaomi` to reject forwarded proxy headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`). Fixed empty-origin `CheckOrigin` in `internal/api/ws/ws.go` using `net.SplitHostPort` and loopback normalization so same-host dashboard origins across ports (`:8088` -> `:1984`) succeed while foreign origins return `403`. Removed `origin: "*"` from `go2rtc.yaml`, `go2rtc.example.yaml`, and `xiaomi_wizard.py`.
+- **Nginx `:1985` Lockdown, File Permissions & Tailscale TLS Renewal**: Restricted the HTTPS `:1985` reverse proxy server block strictly to exact-match `/api/ws` and `/api/webrtc` (`403` on all other paths), renewed the Tailscale SSL certificate (`notAfter=Mar 1 10:32:27 2027 GMT`), and enforced `0o600` permissions on `.env`, `go2rtc.yaml`, `youtube_config.json`, and backup configs.
+- **Backend Opt-In `CCTV_PIN` Session Auth & Input/XSS Hardening (`server.py`, `public/index.html`, `public/settings.html`)**: Added `GET /api/pin/status`, `POST /api/pin/verify` (HMAC-SHA256 `HttpOnly; SameSite=Strict` cookie with a bounded 5-failure / 60-second rate limit returning `403`/`429`), and `POST /api/pin/lock` protecting `POST`/`DELETE` routes when `CCTV_PIN` is set; removed the hardcoded `CORRECT_PIN = '1234'` client check. Returned `410 Gone` on deprecated `/api/auth/login` and `/api/auth/verify_otp`, enforced `Content-Length` integer/non-negative checks (`400`), tightened recording playback filenames with `_RE_MP4_FILENAME` and `os.path.realpath` containment, and escaped dynamic output in `log()`, `renderRecordingsList()`, QR wizard errors, and `showToast()`.
+
+### Fixed
+- **24/7 Real-Time YouTube Live Relay (`youtube_streamer.py`)**: Removed `-re` from live RTSP camera inputs (keeping `-re` on synthetic `anullsrc`), applied low-delay RTSP options (`-fflags +nobuffer+discardcorrupt+genpts`, `-flags low_delay`, `-analyzeduration 1000000`, `-probesize 1000000`, `-timeout 10000000`), capped dual-lens composition at `FPS_BOTH = 20` and `-threads 2`, added `setpts=PTS-STARTPTS` and `eof_action=repeat`, added `-force_key_frames expr:gte(t,n_forced*2)`, `-max_muxing_queue_size 1024`, `-rw_timeout 15000000`, and `-tcp_nodelay 1`, replaced the 3-failure stop limit with endless exponential backoff (`5s–60s`), bounded stderr capture with `deque(maxlen=40)`, and synchronized supervisor lifecycle with `_stop_event` and `_generation`.
+- **Browser Idle/Close Isolation (`public/index.html`, `server.py`)**: Separated browser idle standby (`isLocalIdleStandby`) from global camera standby (`POST /api/streams/standby`) so idle timeouts or closing browser tabs never interrupt server-side YouTube Live or DVR recordings; prevented `fetchStatus()` from overriding local idle standby; added a confirmation guard when manually toggling global standby during active broadcasts; wired `RECONNECTING` and `STANDBY` badges in `updateYouTubeUI()`.
+- **Server Concurrency, Socket Hygiene & Clean Shutdown (`server.py`, `recorder.py`, `stop.sh`)**: Added `recorder.pause_for_standby()`, `recorder.resume_from_standby()`, and `recorder.stop_all()`; bounded `ThreadedTCPServer` concurrency (`BoundedSemaphore(64)`); added 15s default / 60s media-stream request socket timeouts; wrapped MIIO and ping UDP sockets in `try/finally` with `502` handling on control routes; switched `/api/telegram/test` to `STREAM_LEFT`; and added graceful `SIGTERM`/`SIGINT`/`atexit` shutdown.
+
+### Added
+- Extended `tests/test_security_hardening.py` to cover WebSocket origin rejection/acceptance, Nginx `:1985` route lockdown, `0600` file permission checks, `Content-Length` and path validation, `410 Gone` deprecated routes, and opt-in `CCTV_PIN` auth + lockout.
+- Added `tests/test_youtube_realtime.py` covering FFmpeg RTSP real-time flags, CPU caps (`FPS_BOTH=20`, `-threads 2`), 6-failure exponential backoff and stderr capping, live local RTSP-to-FLV FFmpeg dry-runs (`left` and `both`), and Playwright E2E validation of browser idle isolation.
+
 ## [0.1.9] - 2026-11-19
 
 ### Security

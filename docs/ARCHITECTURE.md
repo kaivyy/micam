@@ -91,6 +91,14 @@ flowchart TD
   - Exclusive audio focus with anti-echo protection (listening to one lens automatically mutes the other).
   - 24-hour visual timeline scrubber with fast seeking.
   - Responsive mobile layout with touch targets conforming to accessibility guidelines (>=44px).
+  - Local idle preview standby (`isLocalIdleStandby`) isolates browser inactivity pauses from server-side YouTube Live and DVR broadcasts.
+
+### 5. YouTube Live Relay Engine (`youtube_streamer.py`)
+- **Role:** Persistent 24/7 server-side live broadcast worker independent of connected browser tabs.
+- **Architecture:**
+  - Pulls live streams over local RTSP (`127.0.0.1:8554`), sharing `go2rtc`'s multiplexed camera session with zero extra hardware P2P slots.
+  - Uses real-time low-delay RTSP ingest flags (`-fflags +nobuffer+discardcorrupt+genpts`, `-flags low_delay`, `-timeout 10000000`), paced `anullsrc` silent audio (`-re`), dual-lens compositing capped at `FPS_BOTH = 20` and `-threads 2`, `-force_key_frames`, `-rw_timeout`, and `-tcp_nodelay 1`.
+  - Generation-guarded single supervisor thread with endless exponential backoff (`5s–60s`), bounded stderr tail (`deque(maxlen=40)`), and atomic `0600` config persistence (`youtube_config.json`).
 
 ---
 
@@ -100,8 +108,8 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **8088** | TCP (HTTP) | `server.py` | Dashboard UI, REST API, DVR HTTP 206 video playback |
 | **1984** | TCP (HTTP/WS) | `go2rtc` | WebRTC signaling, MSE stream, HTTP snapshot API (hardened `allow_paths`) |
-| **1985** | TCP (HTTPS/WSS) | `go2rtc` | Secure WebRTC signaling (if SSL configured) |
-| **8554** | TCP (RTSP) | `go2rtc` | RTSP server for DVR engine and external NVRs |
+| **1985** | TCP (HTTPS/WSS) | Nginx -> `go2rtc` | TLS reverse proxy restricted to `= /api/ws` and `= /api/webrtc` (`403` elsewhere) |
+| **8554** | TCP (RTSP) | `go2rtc` | Loopback RTSP server for DVR engine and YouTube relay |
 | **8555** | TCP/UDP | `go2rtc` | WebRTC ICE candidate gathering and peer exchange |
 | **54321** | UDP | Camera MIIO | Xiaomi encrypted local control RPC & P2P handshake |
 
@@ -109,15 +117,14 @@ flowchart TD
 
 ## Security Architecture & Hardening
 
-1. **`go2rtc` Module Loader, API & Command Execution Lockdown:**
-   - `ensure_hardened_go2rtc_yaml()` runs automatically in `start.sh` and `server.py` before `go2rtc` starts, ensuring first-run and upgraded installations always have a hardened `go2rtc.yaml` and automatically stripping any injected `exec:`, `echo:`, or `expr:` lines.
-   - `go2rtc.yaml` restricts active modules via `app.modules` (`api`, `ws`, `rtsp`, `webrtc`, `mp4`, `mjpeg`, `xiaomi`) so `exec`, `echo`, `expr`, `ffmpeg` stream redirector, `http`, `ngrok`, `pinggy`, and `debug` are never initialized even on unpatched upstream `go2rtc` binaries.
-   - `api.allow_paths` restricts HTTP routes strictly to `/api/ws`, `/api/webrtc`, `/api/frame.jpeg`, and `/api/restart`, completely disabling `/api/config`, `/api/streams`, `/api/xiaomi`, and `/api/exit`.
-   - `exec.allow_paths` and `echo.allow_paths` are locked to `["/nonexistent/disabled"]` in both YAML configuration and binary defaults.
-   - In the patched `go2rtc` binary (`patches/go2rtc-v1.9.15-shared-session.patch`), `GetOrPatch()` is strictly read-only (`Get(source)` only), `/api/streams` rejects all mutating methods (`403 Forbidden`), RTSP `ANNOUNCE` push is blocked, RTSP listens on `127.0.0.1:8554` by default, and `/api/restart`, `/api/exit`, `/api/config`, and `/api/xiaomi` enforce loopback-only (`127.0.0.1` / `::1`) caller validation.
-2. **Backend Input Sanitization & Credential Protection (`server.py`, `xiaomi_wizard.py`):**
-   - `sanitize_camera_data()` validates camera IP addresses via Python's `ipaddress.ip_address` and enforces strict regular expressions on `did`, `model`, `region`, `token`, `user_id`, and `pass_token` to eliminate YAML or `.env` injection.
-   - Hardware 32-character hex MIIO tokens are redacted from all HTTP JSON responses (`/api/status`, `/api/wizard/devices`, `/api/wizard/save`).
-   - Mutating `POST` and `DELETE` requests enforce same-origin `Origin`/`Host` verification against cross-site request forgery (CSRF), and DVR `storage_dir` is locked to the server's configured environment path.
+1. **`go2rtc` Module Loader, Origin Check & Proxy Bypass Defense:**
+   - `ensure_hardened_go2rtc_yaml()` runs automatically in `start.sh` and `server.py` before `go2rtc` starts, ensuring first-run and upgraded installations always have a hardened `go2rtc.yaml` without wildcard `origin: "*"` and stripped of injected `exec:`, `echo:`, or `expr:` lines.
+   - `go2rtc.yaml` restricts active modules via `app.modules` (`api`, `ws`, `rtsp`, `webrtc`, `mp4`, `mjpeg`, `xiaomi`) so `exec`, `echo`, `expr`, `ffmpeg` stream redirector, `http`, `ngrok`, `pinggy`, and `debug` are never initialized.
+   - `api.allow_paths` restricts HTTP routes strictly to `/api/ws`, `/api/webrtc`, `/api/frame.jpeg`, and `/api/restart`; `exec.allow_paths` and `echo.allow_paths` remain locked to `["/nonexistent/disabled"]`.
+   - In the patched `go2rtc` binary (`patches/go2rtc-v1.9.15-shared-session.patch`), `GetOrPatch()` is read-only (`Get(source)`), `/api/streams` rejects mutations (`403`), RTSP `ANNOUNCE` push is blocked, WebSocket `CheckOrigin` compares hostnames across ports and rejects foreign origins (`403`), and `/api/restart`, `/api/exit`, `/api/config`, `/api/log`, and `/api/xiaomi` enforce `IsDirectLoopback` (blocking proxy-forwarded `X-Forwarded-For`/`X-Real-IP`/`Forwarded` headers).
+2. **Backend Input Sanitization, Concurrency Caps & Opt-In `CCTV_PIN` (`server.py`, `xiaomi_wizard.py`):**
+   - `sanitize_camera_data()` validates camera IPs (`ipaddress.ip_address`) and strict regexes on `did`, `model`, `region`, `token`, `user_id`, and `pass_token`; MIIO hardware tokens are redacted from all HTTP responses; secret files enforce `0600` permissions.
+   - Mutating `POST` and `DELETE` requests enforce same-origin `Origin`/`Host` CSRF validation, integer/bounded `Content-Length`, strict `_RE_MP4_FILENAME` + `realpath` recording checks, and optional HMAC-SHA256 cookie auth (`CCTV_PIN`, 5-fail/60s rate limit). Legacy `/api/auth/login` and `/api/auth/verify_otp` return `410 Gone`.
+   - `ThreadedTCPServer` caps concurrent workers via `BoundedSemaphore(64)` with socket timeouts and clean `SIGTERM`/`SIGINT`/`atexit` shutdown.
 3. **Network Exposure Best Practices:**
-   - Do not expose ports `8088`, `1984`, or `8554` directly to the public internet via router port-forwarding or unprotected public VPS interfaces. For remote access outside the home LAN, use an encrypted mesh VPN such as **Tailscale** (`tailnet only`).
+   - Do not expose ports `8088`, `1984`, or `8554` directly to the public internet via router port-forwarding or unprotected public VPS interfaces. For remote access outside the home LAN, use an encrypted mesh VPN such as **Tailscale** (`tailnet only`) and keep HTTPS `:1985` restricted strictly to WebSocket/WebRTC paths.
