@@ -296,7 +296,7 @@ Persists YouTube streaming configuration parameters to disk (`youtube_config.jso
 ```
 - Parameters:
   - `lens`: `"left"` (Wide-angle), `"right"` (Telephoto), or `"both"` (Unified dual-lens broadcast).
-  - `quality`: `"native"` (2.5K / 1080p unified), `"1080p"`, or `"720p"`.
+  - `quality`: `"native"` (2.5K / 1080p unified), `"1080p"`, `"720p"`, or `"720p_eco"` (15fps Capped CRF low-bandwidth mode).
   - `layout`: `"side"` (Side-by-Side), `"stack"` (Vertical Stack), or `"pip"` (Picture-in-Picture).
   - `swap`: `false` (Lens 1 primary) or `true` (Lens 2 primary).
   - `fit`: `"contain"` (Preserve aspect ratio with letterboxing) or `"cover"` (Fill frame with edge crop).

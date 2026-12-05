@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-05
+
+### Added
+- **YouTube Live Ultra-Hemat Kuota Preset (`720p_eco`, `youtube_streamer.py`, `server.py`, `public/index.html`):** Added `QUALITY_CHOICES` and the `720p_eco` low-bandwidth mode (`1280x720 @ 15fps`, `-preset superfast`, Capped CRF `-crf 29 -maxrate 750k -bufsize 1500k` for single lens or `1300k` dual-lens, `-g 30 -force_key_frames expr:gte(t,n_forced*2)`, and `64k` silent audio AAC) to substantially lower monthly upload quota usage and CPU/RAM footprint.
+
+### Fixed
+- **Graceful RTMP Stop & Permanent YouTube Rejection Detection (`youtube_streamer.py`, `public/index.html`, `docs/TROUBLESHOOTING.md`):**
+  - Updated `_terminate_proc()` to send `signal.SIGINT` before `SIGTERM`/`SIGKILL` so FFmpeg closes FLV/RTMPS cleanly to support YouTube Studio's *Enable auto-stop* setting.
+  - Added `is_permanent_rtmp_error()` so permanent RTMP rejections or terminated broadcasts (`NetStream.Publish.Rejected`, `Stream has ended`, `403 Forbidden`, etc.) stop the supervisor cleanly and surface the error in `#ytErrorMsg` instead of looping endlessly.
+  - Added guidance on YouTube Studio's *Enable auto-stop* setting inside `#ytGuideBody`.
+- **Prevent Duplicate Background `ffmpeg` Spawns on Module Import (`youtube_streamer.py`, `recorder.py`, `server.py`):** Moved `maybe_auto_start()` initialization out of module import `__init__` into `server.py`'s `__main__` entrypoint so importing backend modules in tests or tools never launches duplicate orphan `ffmpeg` processes.
+- **Sanitized Legacy Test Fixtures (`tests/test_wizard_api.py`, `tests/test_xiaomi_wizard.py`) & Standby Test Isolation (`tests/test_stream_standby.py`):** Replaced historical hardcoded test values with synthetic placeholders and mocked `/api/youtube/status` in `test_frontend_standby_and_idle()` so standby tests run safely even while a live YouTube broadcast is active.
+
+### Security
+- Audited all tracked files and git diffs against local `.env`, `go2rtc.yaml`, `youtube_config.json`, and certificate secrets to ensure zero real credentials remain in repository `HEAD` or are pushed.
+
 ## [0.2.0] - 2026-12-05
 
 ### Security

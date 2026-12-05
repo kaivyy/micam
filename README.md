@@ -101,7 +101,7 @@ To stop the background services:
   * Remote device reboot directly from browser.
 
 * **YouTube Live Streaming Relay (24/7 Cloud Broadcast):**
-  * Stream camera feeds directly to YouTube Live in native 2.5K, 1080p, or 720p with **full real-time RTSP ingest** (low-delay demuxer flags, bounded `FPS_BOTH = 20`, `-threads 2` CPU cap, normalized dual-lens timestamps, and `-force_key_frames` keyframes).
+  * Stream camera feeds directly to YouTube Live in native 2.5K, 1080p, 720p, or **720p Ultra-Hemat** (15fps Capped CRF low-bandwidth mode) with **full real-time RTSP ingest** (low-delay demuxer flags, bounded `FPS_BOTH = 20`, `-threads 2` CPU cap, normalized dual-lens timestamps, and `-force_key_frames` keyframes).
   * **Dual-Lens Unified Live Broadcast**: Broadcast both lenses simultaneously into a single live stream with customizable layouts (**Side-by-Side**, **Vertical Stack**, or **Picture-in-Picture** with custom corner placement, scaling, and lens swap).
   * In-browser setup modal with step-by-step guidance button for acquiring YouTube Stream Key and live `LIVE` / `RECONNECTING` / `STANDBY` indicators.
   * Built-in silent audio generator option (`anullsrc` paced with `-re`) to safeguard private residential live broadcasts from automated Content ID copyright takedowns.

@@ -3258,6 +3258,7 @@
         </div>
         <a href="https://studio.youtube.com/channel/live_streaming" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline" style="font-size: 0.72rem; padding: 0.25rem 0.5rem;">Buka Studio &nearr;</a>
       </div>
+      <div id="ytErrorMsg" style="display: none; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; font-size: 0.76rem; padding: 0.55rem 0.75rem; border-radius: var(--radius-sm); margin-bottom: 0.75rem; word-break: break-word;"></div>
 
       <!-- Guide Accordion Button -->
       <div class="yt-guide-card">
@@ -3274,6 +3275,7 @@
             <li>Di bilah kiri, klik menu <strong>Stream</strong>.</li>
             <li>Cari bagian <strong>Kunci Streaming (Stream Key)</strong> lalu klik tombol <strong>Salin (Copy)</strong>.</li>
             <li><em>Tips Keamanan:</em> Ubah setelan Privasi menjadi <strong>Tidak Publik (Unlisted)</strong> atau <strong>Pribadi (Private)</strong> agar video rumah Anda tidak bisa ditonton publik.</li>
+            <li><em>Auto-Stop di YouTube Studio:</em> Aktifkan <strong>Enable auto-stop (Berhenti otomatis)</strong> pada setelan stream YouTube Studio bila ingin live otomatis berakhir saat Anda menekan <strong>Hentikan Siaran YouTube</strong> di dashboard ini.</li>
             <li>Tempelkan kuncinya ke kolom input di bawah ini, lalu klik <strong>Mulai Siaran</strong>.</li>
           </ol>
         </div>
@@ -3308,7 +3310,8 @@
           <select class="form-select" id="ytQualitySelect" aria-label="Kualitas Video Live YouTube">
             <option value="native">Asli 2.5K (2304x1296)</option>
             <option value="1080p">Full HD 1080p</option>
-            <option value="720p">HD 720p (Hemat Kuota)</option>
+            <option value="720p">HD 720p (Standar)</option>
+            <option value="720p_eco">HD 720p Ultra-Hemat (15fps, Irit Kuota)</option>
           </select>
         </div>
       </div>
@@ -4918,6 +4921,7 @@
       const headerDot = document.getElementById('ytHeaderDot');
       const banner = document.getElementById('ytActiveBanner');
       const bannerTitle = document.getElementById('ytBannerTitle');
+      const errBox = document.getElementById('ytErrorMsg');
       const uptimeVal = document.getElementById('ytUptimeVal');
       const btnStream = document.getElementById('btnToggleYtStream');
       const keySavedBadge = document.getElementById('ytKeySavedBadge');
@@ -4942,6 +4946,15 @@
       }
 
       if (banner) banner.style.display = ytRunning ? 'flex' : 'none';
+      if (errBox) {
+        if (!ytRunning && status.last_error) {
+          errBox.textContent = status.last_error;
+          errBox.style.display = 'block';
+        } else {
+          errBox.textContent = '';
+          errBox.style.display = 'none';
+        }
+      }
       if (bannerTitle) {
         if (status.reconnecting) {
           const tries = status.fail_count ? ` (#${status.fail_count})` : '';

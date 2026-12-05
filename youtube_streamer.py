@@ -3,11 +3,33 @@ from datetime import datetime
 import json
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
 
 _RE_STREAM_KEY = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
+_PERMANENT_RTMP_ERRORS = (
+    "netstream.publish.rejected",
+    "netstream.publish.badname",
+    "netstream.publish.denied",
+    "publish rejected",
+    "stream already ended",
+    "stream has ended",
+    "stream is finished",
+    "broadcast ended",
+    "invalid stream name",
+    "401 unauthorized",
+    "403 forbidden",
+)
+
+
+def is_permanent_rtmp_error(err_msg: str) -> bool:
+    """Return True when RTMP ingest rejects or permanently ends the broadcast."""
+    if not err_msg:
+        return False
+    lower = err_msg.lower()
+    return any(marker in lower for marker in _PERMANENT_RTMP_ERRORS)
 
 
 def validate_stream_key(key: str) -> bool:
@@ -35,6 +57,7 @@ DEFAULT_CONFIG = {
 }
 
 LENS_CHOICES = ("left", "right", "both")
+QUALITY_CHOICES = ("native", "1080p", "720p", "720p_eco")
 LAYOUT_CHOICES = ("side", "stack", "pip")
 FIT_CHOICES = ("contain", "cover")
 PIP_CORNERS = ("tl", "tr", "bl", "br")
@@ -44,6 +67,7 @@ FPS_BOTH = 20
 # Canvas used when both lenses share one frame. Native is capped at 1080p
 # because two 2.5K H.265 decodes plus a larger encode overload a small host.
 CANVAS = {
+    "720p_eco": (1280, 720, "1100k", "1300k"),
     "720p": (1280, 720, "2500k", "3000k"),
     "1080p": (1920, 1080, "4500k", "5500k"),
     "native": (1920, 1080, "4500k", "5500k"),
@@ -77,7 +101,8 @@ def build_both_filter(quality, layout, swap, fit, pip_corner, pip_size):
     """Return (filter_complex, bitrate, maxrate) for two lenses in one frame."""
     cw, ch, bitrate, maxrate = CANVAS.get(quality, CANVAS["native"])
     first, second = ("1:v", "0:v") if swap else ("0:v", "1:v")
-    fps = f"setpts=PTS-STARTPTS,fps={FPS_BOTH}"
+    fps_val = 15 if quality == "720p_eco" else FPS_BOTH
+    fps = f"setpts=PTS-STARTPTS,fps={fps_val}"
 
     if layout == "pip":
         sw = int(cw * pip_size / 100) // 2 * 2
@@ -130,9 +155,14 @@ class YouTubeStreamer:
         self._generation = 0
         self.load_config()
 
-        if self.config.get("auto_start") and validate_stream_key(self.config.get("stream_key", "")):
-            with self.lock:
-                self._launch_supervisor_locked(initial_delay=3.0)
+    def maybe_auto_start(self, initial_delay=3.0):
+        with self.lock:
+            if (
+                self.config.get("auto_start")
+                and validate_stream_key(self.config.get("stream_key", ""))
+                and not (self.running and self.supervisor_thread and self.supervisor_thread.is_alive())
+            ):
+                self._launch_supervisor_locked(initial_delay=initial_delay)
 
     def load_config(self):
         try:
@@ -191,16 +221,27 @@ class YouTubeStreamer:
         if silent_audio:
             cmd.extend(["-re", "-thread_queue_size", "128", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
 
-        gop = str(FPS_BOTH * 2)
+        is_eco = quality == "720p_eco"
+        target_fps = 15 if is_eco else FPS_BOTH
+        gop = str(target_fps * 2)
+        preset = "superfast" if is_eco else "ultrafast"
+        audio_bitrate = "64k" if (is_eco and silent_audio) else "128k"
+
         if both:
             opts = normalize_layout_options(self.config)
             graph, bitrate, maxrate = build_both_filter(
                 quality, opts["layout"], opts["swap"], opts["fit"], opts["pip_corner"], opts["pip_size"]
             )
-            cmd.extend(["-filter_complex", graph, "-b:v", bitrate, "-maxrate", maxrate, "-bufsize", maxrate])
+            if is_eco:
+                buf_k = f"{int(maxrate[:-1]) * 2}k"
+                cmd.extend(["-filter_complex", graph, "-crf", "29", "-maxrate", maxrate, "-bufsize", buf_k])
+            else:
+                cmd.extend(["-filter_complex", graph, "-b:v", bitrate, "-maxrate", maxrate, "-bufsize", maxrate])
             video_map = "[v]"
         else:
-            if quality == "720p":
+            if is_eco:
+                cmd.extend(["-vf", "fps=15,scale=1280:-2", "-crf", "29", "-maxrate", "750k", "-bufsize", "1500k"])
+            elif quality == "720p":
                 cmd.extend(["-vf", "scale=1280:-2", "-b:v", "1200k", "-maxrate", "1500k", "-bufsize", "1500k"])
             elif quality == "1080p":
                 cmd.extend(["-vf", "scale=1920:-2", "-b:v", "2000k", "-maxrate", "2500k", "-bufsize", "2500k"])
@@ -212,7 +253,7 @@ class YouTubeStreamer:
         cmd.extend(
             [
                 "-c:v", "libx264",
-                "-preset", "ultrafast",
+                "-preset", preset,
                 "-tune", "zerolatency",
                 "-threads", "2",
                 "-g", gop,
@@ -224,7 +265,7 @@ class YouTubeStreamer:
         )
 
         if silent_audio:
-            cmd.extend(["-map", video_map, "-map", f"{audio_index}:a:0", "-c:a", "aac", "-b:a", "128k", "-ar", "44100"])
+            cmd.extend(["-map", video_map, "-map", f"{audio_index}:a:0", "-c:a", "aac", "-b:a", audio_bitrate, "-ar", "44100"])
         else:
             cmd.extend(["-map", video_map, "-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k", "-ar", "44100"])
 
@@ -258,16 +299,29 @@ class YouTubeStreamer:
         if not proc or proc.poll() is not None:
             return
         try:
-            proc.terminate()
+            # SIGINT triggers FFmpeg FLV/RTMP graceful close (FCUnpublish/deleteStream)
+            if hasattr(proc, "send_signal"):
+                proc.send_signal(signal.SIGINT)
+            else:
+                proc.terminate()
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             try:
-                proc.kill()
-                proc.wait(timeout=2)
+                proc.terminate()
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
             except Exception:
                 pass
         except Exception:
-            pass
+            try:
+                proc.terminate()
+            except Exception:
+                pass
 
     def start(self, stream_key=None, lens=None, quality=None, silent_audio=None, auto_start=None, layout_options=None):
         with self.lock:
@@ -280,7 +334,7 @@ class YouTubeStreamer:
                 self.config["lens"] = lens
             if layout_options:
                 self.config.update(normalize_layout_options({**self.config, **layout_options}))
-            if quality is not None and quality in ("native", "1080p", "720p"):
+            if quality is not None and quality in QUALITY_CHOICES:
                 self.config["quality"] = quality
             if silent_audio is not None:
                 self.config["silent_audio"] = bool(silent_audio)
@@ -369,6 +423,12 @@ class YouTubeStreamer:
                     self.fail_count += 1
 
                 err_msg = "\n".join(err_tail).strip()[-300:] if err_tail else ""
+                if err_msg and is_permanent_rtmp_error(err_msg):
+                    self.running = False
+                    self.started_at = None
+                    self.fail_count = 0
+                    self.last_error = f"Siaran ditolak atau diakhiri di YouTube Studio: {err_msg}"
+                    break
                 if proc is not None and exit_code != 0:
                     self.last_error = f"FFmpeg exit ({exit_code}): {err_msg}" if err_msg else f"FFmpeg exit code {exit_code}"
 

@@ -1,5 +1,6 @@
 import io
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -13,8 +14,10 @@ import youtube_streamer as ys_mod
 from youtube_streamer import (
     DEFAULT_CONFIG,
     FPS_BOTH,
+    QUALITY_CHOICES,
     YouTubeStreamer,
     build_both_filter,
+    is_permanent_rtmp_error,
 )
 
 
@@ -147,6 +150,53 @@ def test_supervisor_exponential_backoff_and_clean_stop(monkeypatch):
     assert inst.running is False
 
 
+def test_permanent_rtmp_error_stops_reconnect_loop_and_graceful_sigint(monkeypatch):
+    assert is_permanent_rtmp_error("Server error: NetStream.Publish.Rejected") is True
+    assert is_permanent_rtmp_error("Stream has ended") is True
+    assert is_permanent_rtmp_error("Broken pipe") is False
+
+    inst = _make_isolated_streamer()
+    fake_event = _FastBackoffEvent(max_waits=5)
+    inst._stop_event = fake_event
+
+    def fake_popen(*args, **kwargs):
+        class _FakeProc:
+            stderr = io.StringIO("rtmps://a.rtmps.youtube.com/live2/abc: Server error: NetStream.Publish.Rejected\n")
+
+            def poll(self):
+                return 1
+
+            def wait(self, timeout=None):
+                return 1
+
+        return _FakeProc()
+
+    monkeypatch.setattr(ys_mod.subprocess, "Popen", fake_popen)
+    ok, _ = inst.start()
+    assert ok is True
+    inst.supervisor_thread.join(timeout=3)
+    assert not inst.supervisor_thread.is_alive()
+    assert inst.running is False
+    assert fake_event.waits == []
+    assert inst.last_error and "YouTube Studio" in inst.last_error
+
+    # Verify _terminate_proc prefers SIGINT before kill()
+    signals_sent = []
+
+    class _FakeRunningProc:
+        def poll(self):
+            return None
+
+        def send_signal(self, sig):
+            signals_sent.append(sig)
+
+        def wait(self, timeout=None):
+            return 0
+
+    YouTubeStreamer._terminate_proc(_FakeRunningProc())
+    assert signals_sent == [signal.SIGINT]
+
+
 def test_live_ffmpeg_rtsp_dry_run_single_and_both():
     # Ensure go2rtc RTSP listener is active locally
     try:
@@ -247,3 +297,55 @@ def test_browser_idle_timeout_keeps_server_streams_alive():
         assert len(standby_posts) == 1  # dismissed confirm -> no global standby POST
 
         browser.close()
+
+
+def test_720p_eco_capped_crf_and_live_dry_run():
+    assert "720p_eco" in QUALITY_CHOICES
+    inst = _make_isolated_streamer()
+
+    cmd_single = inst._build_ffmpeg_cmd("live_12345678_abcd", "left", "720p_eco", True)
+    assert "fps=15,scale=1280:-2" in cmd_single
+    assert cmd_single[cmd_single.index("-preset") + 1] == "superfast"
+    assert cmd_single[cmd_single.index("-crf") + 1] == "29"
+    assert cmd_single[cmd_single.index("-maxrate") + 1] == "750k"
+    assert cmd_single[cmd_single.index("-bufsize") + 1] == "1500k"
+    assert cmd_single[cmd_single.index("-g") + 1] == "30"
+    assert cmd_single[cmd_single.index("-b:a") + 1] == "64k"
+    assert cmd_single[cmd_single.index("-threads") + 1] == "2"
+
+    cmd_both = inst._build_ffmpeg_cmd("live_12345678_abcd", "both", "720p_eco", True)
+    fc_idx = cmd_both.index("-filter_complex") + 1
+    assert "setpts=PTS-STARTPTS,fps=15" in cmd_both[fc_idx]
+    assert cmd_both[cmd_both.index("-crf") + 1] == "29"
+    assert cmd_both[cmd_both.index("-maxrate") + 1] == "1300k"
+    assert cmd_both[cmd_both.index("-b:a") + 1] == "64k"
+
+    try:
+        with socket.create_connection(("127.0.0.1", 8554), timeout=2):
+            pass
+    except OSError:
+        pytest.skip("go2rtc RTSP listener 127.0.0.1:8554 not reachable")
+
+    cut = cmd_single.index("-rw_timeout")
+    dry_cmd = cmd_single[:cut] + ["-t", "3", "-f", "flv", "-flvflags", "no_duration_filesize", "-y", "/dev/null"]
+    res = subprocess.run(
+        dry_cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=20,
+    )
+    assert res.returncode == 0, f"720p_eco dry-run failed: {res.stderr}"
+
+
+def test_import_has_no_auto_start_side_effects(monkeypatch):
+    # Importing youtube_streamer / instantiating in tests must not spawn live streams even with auto_start=True
+    def fake_load(self):
+        self.config.update({"auto_start": True, "stream_key": "live_12345678_abcd"})
+
+    monkeypatch.setattr(YouTubeStreamer, "load_config", fake_load)
+    inst = YouTubeStreamer()
+    assert inst.config["auto_start"] is True
+    assert inst.running is False
+    assert inst.supervisor_thread is None

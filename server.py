@@ -44,7 +44,7 @@ load_env(os.path.join(BASE_DIR, ".env"))
 
 from recorder import recorder
 from xiaomi_wizard import wizard_session, sanitize_camera_data, ensure_hardened_go2rtc_yaml
-from youtube_streamer import youtube_streamer, normalize_layout_options, validate_stream_key
+from youtube_streamer import youtube_streamer, normalize_layout_options, validate_stream_key, QUALITY_CHOICES
 
 _RE_TELEGRAM_TOKEN = re.compile(r"^[0-9]{5,16}:[A-Za-z0-9_-]{20,64}$")
 _RE_TELEGRAM_CHAT_ID = re.compile(r"^(-?[0-9]{1,24}|@[A-Za-z0-9_]{5,64})$")
@@ -840,7 +840,7 @@ class CCTVHandler(http.server.SimpleHTTPRequestHandler):
             layout_options = {k: data[k] for k in ("layout", "swap", "fit", "pip_corner", "pip_size") if k in data}
             if layout_options:
                 youtube_streamer.config.update(normalize_layout_options({**youtube_streamer.config, **layout_options}))
-            if data.get("quality") in ("native", "1080p", "720p"):
+            if data.get("quality") in QUALITY_CHOICES:
                 youtube_streamer.config["quality"] = data["quality"]
             if "silent_audio" in data:
                 youtube_streamer.config["silent_audio"] = bool(data["silent_audio"])
@@ -1210,6 +1210,8 @@ if __name__ == "__main__":
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
+    recorder.maybe_auto_start()
+    youtube_streamer.maybe_auto_start(initial_delay=3.0)
     print(f"CCTV Dashboard Server listening on http://0.0.0.0:{PORT}")
     try:
         server.serve_forever()

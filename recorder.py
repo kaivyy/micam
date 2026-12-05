@@ -75,12 +75,13 @@ class RecorderManager:
         self._storage_cached_bytes = 0
         self.load_config()
         self.ensure_storage_dir()
+        self.cleanup_thread = None
 
-        # Start maintenance background thread for retention and disk cleanup
-        self.cleanup_thread = threading.Thread(target=self._maintenance_loop, daemon=True)
-        self.cleanup_thread.start()
-
-        # If auto-record was enabled, start it
+    def maybe_auto_start(self):
+        with self.lock:
+            if self.cleanup_thread is None or not self.cleanup_thread.is_alive():
+                self.cleanup_thread = threading.Thread(target=self._maintenance_loop, daemon=True)
+                self.cleanup_thread.start()
         if self.config.get("auto_record_enabled", False):
             self.start_auto()
 

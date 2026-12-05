@@ -27,6 +27,17 @@ def test_stream_release_api():
     with urllib.request.urlopen(req_reset, timeout=5) as res:
         assert res.status == 200
 
+def _mock_youtube_inactive(page):
+    page.route(
+        "**/api/youtube/status",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body='{"active": false, "reconnecting": false, "paused_by_standby": false, "stream_key_set": false}',
+        ),
+    )
+
+
 def test_frontend_standby_and_idle():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -35,6 +46,7 @@ def test_frontend_standby_and_idle():
         print("\n--- TEST 1: Desktop Viewport (1280x800) ---")
         context = browser.new_context(viewport={"width": 1280, "height": 800})
         page = context.new_page()
+        _mock_youtube_inactive(page)
         page.goto("http://127.0.0.1:8088", wait_until="networkidle")
 
         # Verify button and idle select exist
@@ -86,6 +98,7 @@ def test_frontend_standby_and_idle():
         print("\n--- TEST 2: Mobile Viewport (390x844) ---")
         context_mobile = browser.new_context(viewport={"width": 390, "height": 844})
         page_mobile = context_mobile.new_page()
+        _mock_youtube_inactive(page_mobile)
         page_mobile.goto("http://127.0.0.1:8088", wait_until="networkidle")
 
         # Check that on mobile it defaults to kedua lensa (both)

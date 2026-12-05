@@ -17,14 +17,14 @@ def test_wizard_check_configured_false_when_empty():
 
 def test_wizard_check_configured_true_when_valid():
     with patch.dict(os.environ, {
-        "CCTV_CAMERA_IP": "192.168.1.11",
+        "CCTV_CAMERA_IP": "192.0.2.10",
         "CCTV_DID": "999888777",
         "CCTV_TOKEN_HEX": "abcdef0123456789abcdef0123456789",
         "CCTV_LENS_MODE": "dual"
     }):
         status = server.get_wizard_configuration_status()
         assert status["configured"] is True
-        assert status["camera"]["ip"] == "192.168.1.11"
+        assert status["camera"]["ip"] == "192.0.2.10"
         assert status["camera"]["lens_type"] == "dual"
 
 
